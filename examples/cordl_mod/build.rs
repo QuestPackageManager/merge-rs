@@ -1,4 +1,4 @@
-//! Emits `merge_types.json` into OUT_DIR from this package's `merge_type!`
+//! Emits `cordl_mod.json` into OUT_DIR from this package's `merge_type!`
 //! blocks (`mergegen` parses the source; no emit binary, no registration).
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -22,11 +22,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain-file: true
-          components: clippy, rustfmt
-
+      # No toolchain step: rustup installs rust-toolchain.toml (channel +
+      # clippy + rustfmt) automatically on the first cargo command.
       - name: Format check
         run: cargo fmt --all --check
 
@@ -42,10 +39,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain-file: true
-          targets: aarch64-linux-android
+      # rustup installs rust-toolchain.toml automatically; cargo-ndk adds
+      # the aarch64-linux-android target itself.
 
       # Installs the workspace qpm2.json NDK (^30) without restoring: the
       # ffi feature's extern tree (merge + libil2cpp) is not resolvable in CI
@@ -81,9 +76,12 @@ jobs:
           echo "checking $SO"
           readelf --dyn-syms "$SO" | grep -q '__merge_TestBehaviour_GetAmount'
           readelf --dyn-syms "$SO" | grep -q '__merge_TestBehaviour_Dispose'
-          MANIFEST=$(find target/aarch64-linux-android/release/build/test_mod* -name 'merge_types.json' | head -1)
+          MANIFEST=$(find target/aarch64-linux-android/release/build/test_mod* -name 'test_mod.json' | head -1)
           echo "checking $MANIFEST"
           grep -q '"schemaVersion": 1' "$MANIFEST"
+          CORDL_MANIFEST=$(find target/aarch64-linux-android/release/build/cordl_mod* -name 'cordl_mod.json' | head -1)
+          echo "checking $CORDL_MANIFEST"
+          grep -q '"Zenject.Context"' "$CORDL_MANIFEST"
           CORDL_SO=$(find target/aarch64-linux-android/release/deps -name 'libcordl_mod.so' | head -1)
           echo "checking $CORDL_SO"
           readelf -W --dyn-syms "$CORDL_SO" | grep -q '__merge_ModContext_InstallInstallers'

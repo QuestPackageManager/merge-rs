@@ -3,12 +3,12 @@
 //! example for the same declarations against generated bindings.
 //!
 //! ```sh
-//! # builds the cdylib and writes merge_types.json into its OUT_DIR
+//! # builds the cdylib and writes test_mod.json into its OUT_DIR
 //! cargo ndk -t arm64-v8a build --release
 //! ```
 //!
 //! The manifests land in `$(cargo env MERGE_MANIFEST_DIR)`; ship
-//! `libtest_mod.so` + `merge_types.json` in the qmod. Merge's `LoadAll`
+//! `libtest_mod.so` + `test_mod.json` in the qmod. Merge's `LoadAll`
 //! finds the manifest in the mods directory before il2cpp registers any
 //! metadata and creates the types.
 

@@ -1,5 +1,5 @@
-//! `merge_types.json` generator for the [Merge](https://github.com/Fernthedev/Merge)
-//! qmod - the cbindgen of Merge manifests: a *build-dependency* library your
+//! Manifest generator for the [Merge](https://github.com/Fernthedev/Merge)
+//! qmod - the cbindgen of Merge manifests (one `<crate>.json` per mod): a *build-dependency* library your
 //! mod's `build.rs` calls, which parses your source for the same
 //! `merge_type!` blocks the
 //! [`merge-rs-macros`](https://docs.rs/merge-rs-macros) crate expands, and
@@ -32,7 +32,8 @@ pub mod model;
 pub mod parse;
 pub mod scan;
 
-/// Write the package's `merge_types.json` manifests, straight from source:
+/// Write the package's manifests (`<crate>.json`, see [`scan::emit`]),
+/// straight from source:
 /// every `merge_type!` block under `<CARGO_MANIFEST_DIR>/src` is parsed and
 /// serialized into `OUT_DIR`. The build re-runs whenever any scanned source
 /// file changes, so the manifests in `OUT_DIR` are always current; take

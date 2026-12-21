@@ -357,6 +357,36 @@ merge_type! {
 }
 
 #[test]
+fn manifest_files_are_named_after_the_crate() {
+    // Every mod ships its own manifest file (`chroma.json` for the chroma
+    // crate), so mods sharing the Mods directory cannot overwrite each
+    // other. Multi-assembly mods get `<crate>.<assembly>.json`.
+    let dir = fixture("crate-stem", &[("lib.rs", SIMPLE)]);
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"chroma\"\nversion = \"0.1.0\"\n\n[features]\nx = []\n",
+    )
+    .unwrap();
+    let out = dir.join("out");
+    mergegen::scan::emit(&dir, &out, Some("libchroma.so")).unwrap();
+    assert!(out.join("chroma.Test.json").is_file());
+    assert!(out.join("chroma.Other.json").is_file());
+
+    let dir = fixture("crate-stem-one", &[("lib.rs", ONE)]);
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"chroma\"\n").unwrap();
+    let out = dir.join("out");
+    mergegen::scan::emit(&dir, &out, None).unwrap();
+    assert!(out.join("chroma.json").is_file());
+}
+
+const ONE: &str = r#"
+merge_type! {
+    #[merge(assembly = "Chroma", namespace = "Chroma")]
+    class Effect;
+}
+"#;
+
+#[test]
 fn inheritance_clause_is_sugar_for_parent_and_interfaces() {
     // `Name: Parent, Interface, ...`: the first entry parents, the rest
     // implement. Paths and manifest strings mix; binding rules still

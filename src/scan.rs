@@ -1,5 +1,5 @@
 //! Source-tree scanning: find every `merge_type!` block in a package's
-//! `src/` and emit the `merge_types.json` manifests. This is what a mod's
+//! `src/` and emit the manifests (one `<crate>.json`). This is what a mod's
 //! `build.rs` runs (through `mergegen::emit_manifests`) - no emitted
 //! registration code, no binary to execute, purely syntactic and
 //! deterministic. The block is parsed with `crate::merge_type::Def`, the
@@ -132,9 +132,14 @@ pub struct EmitOut {
 /// Scan `package_dir/src` and write the manifests into `out_dir`:
 ///
 /// * no declarations: writes nothing and warns;
-/// * one assembly: `out_dir/merge_types.json`;
-/// * several assemblies: `out_dir/merge_types.<assembly>.json` each (Merge's
-///   `LoadAll` picks up every `merge_types*.json`).
+/// * one assembly: `out_dir/<crate>.json`;
+/// * several assemblies: `out_dir/<crate>.<assembly>.json` each.
+///
+/// The stem is the package name from `Cargo.toml` (fallback
+/// `merge_types`), so every mod ships its **own** manifest file - `chroma.json`
+/// for the chroma crate - and mods sharing the Mods directory never
+/// overwrite each other's manifest. Merge's `LoadAll` loads every `*.json`
+/// in the tree that carries a `schemaVersion`.
 ///
 /// `code_file` is the optional `.so` Merge dlsym's method `symbol`s from.
 pub fn emit(
@@ -161,9 +166,11 @@ pub fn emit(
             out_dir.display()
         )]
     })?;
+    let stem = manifest_stem(package_dir);
+    clear_stale(out_dir, &stem);
     let assemblies = model::assembly_names(&decls);
     if assemblies.len() == 1 {
-        let path = out_dir.join("merge_types.json");
+        let path = out_dir.join(format!("{stem}.json"));
         write(
             &path,
             &model::manifest_json(assemblies[0], code_file, &decls),
@@ -176,7 +183,7 @@ pub fn emit(
                 .filter(|d| d.assembly == assembly)
                 .cloned()
                 .collect();
-            let path = out_dir.join(format!("merge_types.{assembly}.json"));
+            let path = out_dir.join(format!("{stem}.{assembly}.json"));
             write(&path, &model::manifest_json(assembly, code_file, &scoped))?;
             files.push(path);
         }
@@ -186,6 +193,58 @@ pub fn emit(
         type_count: decls.len(),
         warnings,
     })
+}
+
+/// Remove this emitter's own previous outputs from `out_dir` - the legacy
+/// `merge_types*.json` naming and any `<stem>[.<assembly>].json` (renamed
+/// assemblies included). OUT_DIR survives rebuilds, and since Merge loads
+/// every manifest-marked JSON, a stale leftover would declare types twice.
+fn clear_stale(out_dir: &Path, stem: &str) {
+    let is_stale = |name: &str| -> bool {
+        name.ends_with(".json") && (name.starts_with("merge_types") || name.starts_with(stem))
+    };
+    if let Ok(entries) = std::fs::read_dir(out_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && is_stale(
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .as_ref(),
+                )
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// The package name from `<package_dir>/Cargo.toml` (naive scan of the
+/// `[package]` section; no toml dependency), or `merge_types` when there is
+/// nothing to read - the legacy manifest stem.
+fn manifest_stem(package_dir: &Path) -> String {
+    let mut in_package = false;
+    if let Ok(toml) = std::fs::read_to_string(package_dir.join("Cargo.toml")) {
+        for line in toml.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_package = line == "[package]";
+                continue;
+            }
+            if in_package
+                && let Some(rest) = line
+                    .strip_prefix("name")
+                    .and_then(|r| r.trim_start().strip_prefix('='))
+            {
+                let name = rest.trim().trim_matches('\'').trim_matches('"');
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    "merge_types".to_string()
 }
 
 fn write(path: &Path, contents: &str) -> Result<(), Vec<String>> {
