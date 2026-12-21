@@ -53,8 +53,14 @@ merge_type! {
 
     export impl MyBehaviour {
         // Exported via a generated `__merge_MyBehaviour_GetAmount` shim.
-        #[merge(virtual, newslot, overrides = "System.Object::Finalize")]
         pub fn GetAmount(&self) -> i32 { self.amount }
+
+        // `virtual, newslot`: declares a NEW vtable slot - a fresh virtual
+        // this type owns and others override. To override a base's existing
+        // slot instead, name it: `overrides = "Ns.Base::Method"` (in
+        // `trait impl` blocks that is implied from trait + method name).
+        #[merge(virtual, newslot)]
+        pub fn Describe(&self) -> i32 { self.amount * 2 }
 
         // No receiver => C# static.
         pub fn Create(amount: i32) -> bool { true }
@@ -123,7 +129,7 @@ One `merge_type!` block per type: the declaration, `export impl` blocks, `trait 
 
 **Fields.** `#[merge(type = "...", name = "...", attributes = ...)]`; inferred from Rust types when omitted (`i32`→`int32`, `&T`→`T*`, arrays →`T[]`, `System::String`→`System.String`, ...).
 
-**`export impl Ty`** — every method enters the manifest and gets a `#[unsafe(no_mangle)] extern "C"` shim (`__merge_<Type>_<method>`; override with `symbol`). `&self` reborrows the instance pointer, no receiver = static. `virtual fn` marks a method virtual. Per-method `#[merge(...)]`: `name`, flag words (`virtual`, `final`, `newslot`, `abstract`, visibility — ORed onto public|hidebysig|static-from-receiver), `flags = virtual | 0x100` (replaces defaults), `iflags`, `overrides = "Ns.Base::Method"`, per-parameter `#[merge(ty = "...")]`.
+**`export impl Ty`** — every method enters the manifest and gets a `#[unsafe(no_mangle)] extern "C"` shim (`__merge_<Type>_<method>`; override with `symbol`). `&self` reborrows the instance pointer, no receiver = static. `virtual fn` marks a method virtual. Per-method `#[merge(...)]`: `name`, flag words (`virtual`, `final`, `newslot`, `abstract`, visibility — ORed onto public|hidebysig|static-from-receiver), `flags = virtual | 0x100` (replaces defaults), `iflags`, `overrides = "Ns.Base::Method"` (auto-derived in `trait impl` from trait + method name; explicit always wins), per-parameter `#[merge(ty = "...")]`.
 
 **`trait impl Path::Trait for Ty`** — like `export impl`, but `overrides` is derived and a real `impl Trait for Ty` is emitted (so signatures are type-checked). Parent methods become `virtual`; interface implementations become `virtual | final | newslot`.
 

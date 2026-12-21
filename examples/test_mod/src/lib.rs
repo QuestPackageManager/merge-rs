@@ -41,15 +41,21 @@ merge_type! {
     }
 
     export impl TestBehaviour {
-        /// Virtual override of `System.Object::Finalize` (the nearest
-        /// base that really declares a virtual here - Unity's message
-        /// methods are not virtual), flagged explicitly; Merge dlsym's
-        /// the generated `__merge_TestBehaviour_GetAmount` shim from
-        /// `codeFile` and uses it as the method pointer.
-        #[merge(virtual, newslot, overrides = "System.Object::Finalize")]
+        /// A plain export (not an override): exported plainly, dispatched
+        /// by name like a Unity message receiver.
         pub fn GetAmount(&self) -> i32 {
             self.amount
         }
+
+        /// An explicit override of a base virtual. `Finalize` is one of
+        /// the few real virtuals on the default parent `System.Object`
+        /// (Unity message methods are not virtual). In `trait impl`
+        /// blocks the `overrides` target is derived from the trait +
+        /// method name; here it is spelled out. Merge dlsym's the
+        /// generated `__merge_TestBehaviour_Finalize` shim from `codeFile`
+        /// and uses it as the method pointer.
+        #[merge(virtual, overrides = "System.Object::Finalize")]
+        pub fn Finalize(&self) {}
 
         /// Static (no receiver): the C# method takes no instance and the
         /// default flags carry the Static bit.
