@@ -70,8 +70,9 @@ use syn::parse_macro_input;
 /// ref or binding path; inferred from the Rust type when omitted), `name`,
 /// `attributes`.
 ///
-/// Method options: a `virtual` keyword on the signature (`virtual fn`)
-/// marks the method virtual; `#[merge(...)]` takes `name`
+/// Method options: signature flag words `virtual fn` (fill a base vtable
+/// slot) and `new fn` (claim a fresh one), in any order and around `pub` -
+/// spelling `#[merge(virtual)]` / `#[merge(newslot)]`; `#[merge(...)]` takes `name`
 /// (default the Rust fn name), flag words (`virtual`, `final`, `newslot`,
 /// ... ORed onto the defaults: public | hidebysig | static-from-receiver;
 /// `trait impl` methods are always virtual, plus final | newslot for

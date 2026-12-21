@@ -301,6 +301,56 @@ merge_type! {
 }
 
 #[test]
+fn signature_flag_words_virtual_and_new() {
+    // `virtual fn` fills a base vtable slot; `new fn` claims a fresh one
+    // (both spellable as `#[merge(virtual)]` / `#[merge(newslot)]` too);
+    // they combine, in either order, around visibility.
+    let src = r#"
+merge_type! {
+    #[merge("MyMod")]
+    struct S;
+
+    export impl S {
+        virtual fn V(&self) {}
+        new fn N(&self) {}
+        virtual new fn VN(&self) {}
+        new pub virtual fn NV(&self) {}
+        fn Plain(&self) {}
+    }
+}
+"#;
+    let (_dir, out) = emit("sig-flags", &[("lib.rs", src)], None);
+    let m = read(&out.join("merge_types.json"));
+    let methods = m["types"][0]["methods"].as_array().unwrap();
+    let base = 0x6 | 0x80;
+    assert_eq!(methods[0]["flags"], base | 0x40);
+    assert_eq!(methods[1]["flags"], base | 0x100);
+    assert_eq!(methods[2]["flags"], base | 0x40 | 0x100);
+    assert_eq!(methods[3]["name"], "NV");
+    assert_eq!(methods[3]["flags"], base | 0x40 | 0x100);
+    assert_eq!(methods[4]["flags"], base);
+    // The Rust item keeps its visibility after the words are stripped.
+    assert_eq!(methods[3]["symbol"], "__merge_S_NV");
+}
+
+#[test]
+fn signature_flag_words_reject_statics() {
+    // No instance, no vtable: `virtual`/`new` cannot apply to a static.
+    let src = r#"
+merge_type! {
+    #[merge("MyMod")]
+    struct S;
+
+    export impl S {
+        new fn Make() -> bool { true }
+    }
+}
+"#;
+    let errs = errors("sig-static", src);
+    assert!(errs[0].contains("mutually exclusive"), "{errs:?}");
+}
+
+#[test]
 fn interface_implementations_are_always_final_virtual_newslot() {
     // Interface method implementations compile (in C#) as sealed virtual
     // methods claiming a new slot; the macro always marks `trait impl`

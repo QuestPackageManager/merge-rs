@@ -54,8 +54,8 @@ merge_type! {
         /// method name; here it is spelled out. Merge dlsym's the
         /// generated `__merge_TestBehaviour_Finalize` shim from `codeFile`
         /// and uses it as the method pointer.
-        #[merge(virtual, overrides = "System.Object::Finalize")]
-        pub fn Finalize(&self) {}
+        #[merge(overrides = "System.Object::Finalize")]
+        virtual fn Finalize(&self) {}
 
         /// Static (no receiver): the C# method takes no instance and the
         /// default flags carry the Static bit.

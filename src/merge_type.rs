@@ -122,20 +122,20 @@ impl Parse for Def {
             let kind = block_kind(input)?;
             let ahead = input.fork();
             let _: Vec<syn::Attribute> = ahead.call(syn::Attribute::parse_outer)?;
-            let (mut item_impl, virtuals) = match kind {
+            let (mut item_impl, marks) = match kind {
                 BlockKind::Export => {
                     parse_export_kw(&ahead)?;
                     parse_impl_virtual(&ahead)?
                 }
                 BlockKind::Trait => {
                     ahead.parse::<syn::Token![trait]>()?;
-                    let (mut item_impl, virtuals) = parse_impl_virtual(&ahead)?;
+                    let (mut item_impl, marks) = parse_impl_virtual(&ahead)?;
                     for item in &mut item_impl.items {
                         if let syn::ImplItem::Fn(f) = item {
                             f.vis = syn::Visibility::Inherited;
                         }
                     }
-                    (item_impl, virtuals)
+                    (item_impl, marks)
                 }
             };
             syn::parse::discouraged::Speculative::advance_to(input, &ahead);
@@ -159,7 +159,7 @@ impl Parse for Def {
                 &item.ident,
                 &decl.name,
                 trait_base.as_ref().map(|(b, i)| (b.as_str(), *i)),
-                &virtuals,
+                &marks,
                 &mut decl.type_checks,
             )?;
             decl.methods.extend(methods);
@@ -224,17 +224,18 @@ fn block_kind(input: ParseStream) -> syn::Result<BlockKind> {
     ))
 }
 
-/// Parse an `impl` block, accepting merge's `virtual` keyword on method
-/// signatures (`virtual fn`, in either order around `pub`). `virtual` is
-/// a Rust reserved word that `syn` rejects, so the body's top-level
-/// tokens are rebuilt without it and the marked method names come back
-/// for the flag layer to OR in (identical in effect to `#[merge(virtual)]`
-/// and implied by every `trait impl` method anyway).
-fn parse_impl_virtual(input: ParseStream) -> syn::Result<(ItemImpl, Vec<Ident>)> {
+/// Parse an `impl` block, accepting merge's signature flag words `virtual`
+/// and `new` (`virtual fn`, `new fn`, or `virtual new fn` in any order and
+/// around `pub`). They mean `#[merge(virtual)]` and `#[merge(newslot)]`:
+/// fill a base vtable slot vs claim a fresh one. `virtual` is a Rust
+/// reserved word `syn` rejects (and `new fn` would parse as a fn named
+/// `new`), so the body's top-level tokens are rebuilt without the words
+/// and the marked method names come back for the flag layer to OR in.
+fn parse_impl_virtual(input: ParseStream) -> syn::Result<(ItemImpl, Vec<Mark>)> {
     use proc_macro2::Delimiter;
     use proc_macro2::TokenTree;
     let mut toks: Vec<TokenTree> = Vec::new();
-    let mut virtuals: Vec<Ident> = Vec::new();
+    let mut marks: Vec<Mark> = Vec::new();
     while !input.is_empty() {
         let tt: TokenTree = input.parse()?;
         let g = match &tt {
@@ -248,14 +249,26 @@ fn parse_impl_virtual(input: ParseStream) -> syn::Result<(ItemImpl, Vec<Ident>)>
         let mut body: Vec<TokenTree> = Vec::with_capacity(trees.len());
         let mut i = 0;
         while i < trees.len() {
-            if let TokenTree::Ident(id) = &trees[i]
-                && id == "virtual"
+            if let TokenTree::Ident(w) = &trees[i]
+                && (w == "virtual" || w == "new")
             {
-                // Look ahead across visibility/qualifiers (`pub`,
-                // `pub(crate)`, `const`, ...) for the `fn` this marks.
-                let mut j = i + 1;
+                // Walk a run of flag words and qualifiers (`virtual`,
+                // `new`, `pub`, `pub(crate)`, `const`, ...) looking for
+                // the `fn` they mark. Each flag word counts once.
+                let mut j = i;
+                let mut kw_virtual = false;
+                let mut kw_new = false;
+                let mut fn_at = None;
                 while let Some(next) = trees.get(j) {
                     match next {
+                        TokenTree::Ident(w) if w == "virtual" && !kw_virtual => {
+                            kw_virtual = true;
+                            j += 1;
+                        }
+                        TokenTree::Ident(w) if w == "new" && !kw_new => {
+                            kw_new = true;
+                            j += 1;
+                        }
                         TokenTree::Ident(w)
                             if w == "pub"
                                 || w == "const"
@@ -271,19 +284,30 @@ fn parse_impl_virtual(input: ParseStream) -> syn::Result<(ItemImpl, Vec<Ident>)>
                                 j += 1;
                             }
                         }
-                        TokenTree::Ident(f) if f == "fn" => break,
+                        TokenTree::Ident(f) if f == "fn" => {
+                            fn_at = Some(j);
+                            break;
+                        }
                         _ => break,
                     }
                 }
-                let marks_fn = trees
-                    .get(j)
-                    .is_some_and(|t| matches!(t, TokenTree::Ident(f) if f == "fn"));
-                if marks_fn {
-                    if let Some(TokenTree::Ident(name)) = trees.get(j + 1) {
-                        virtuals.push(name.clone());
+                if let Some(fn_at) = fn_at {
+                    if let Some(TokenTree::Ident(name)) = trees.get(fn_at + 1) {
+                        marks.push(Mark {
+                            name: name.clone(),
+                            virtual_: kw_virtual,
+                            newslot: kw_new,
+                        });
                     }
-                    // Drop the keyword; Rust never sees it.
-                    i += 1;
+                    // Keep the qualifiers, drop the flag words themselves.
+                    for tree in &trees[i..fn_at] {
+                        let flag = matches!(tree, TokenTree::Ident(w)
+                            if (w == "virtual" && kw_virtual) || (w == "new" && kw_new));
+                        if !flag {
+                            body.push(tree.clone());
+                        }
+                    }
+                    i = fn_at;
                     continue;
                 }
             }
@@ -299,7 +323,16 @@ fn parse_impl_virtual(input: ParseStream) -> syn::Result<(ItemImpl, Vec<Ident>)>
         break;
     }
     let item: ItemImpl = syn::parse2(toks.into_iter().collect())?;
-    Ok((item, virtuals))
+    Ok((item, marks))
+}
+
+/// A method's merge-only signature flag words: the fn name plus `virtual`
+/// (fill a base vtable slot) and `new` (claim a fresh one).
+#[derive(Clone)]
+struct Mark {
+    name: Ident,
+    virtual_: bool,
+    newslot: bool,
 }
 
 /// Parse a `struct` item, accepting merge's `class` keyword for reference
@@ -457,8 +490,8 @@ fn parse_entry(toks: Vec<proc_macro2::TokenTree>) -> syn::Result<parse::InheritE
 enum Origin<'a> {
     /// Plain exported method.
     Plain,
-    /// `virtual fn` on the signature.
-    Keyword,
+    /// `virtual` / `new` flag words on the signature.
+    Keyword { virtual_: bool, newslot: bool },
     /// `trait impl` method: fills the named trait type's slot (interface
     /// implementation vs parent virtual).
     Trait {
@@ -601,7 +634,7 @@ fn export_methods(
     struct_ident: &Ident,
     decl_name: &str,
     trait_base: Option<(&str, bool)>,
-    virtuals: &[Ident],
+    marks: &[Mark],
     type_checks: &mut Vec<syn::ExprPath>,
 ) -> syn::Result<(Vec<Method>, Vec<Shim>)> {
     match &*item.self_ty {
@@ -641,9 +674,14 @@ fn export_methods(
         let origin = match trait_base {
             Some((base, iface)) => Origin::Trait { base, iface },
             // A `trait impl` block's virtual bit is implied; otherwise the
-            // signature's `virtual` keyword may set it.
-            None if virtuals.contains(&rust_fn.sig.ident) => Origin::Keyword,
-            None => Origin::Plain,
+            // signature's `virtual` / `new` words may set the bits.
+            None => match marks.iter().find(|m| m.name == rust_fn.sig.ident) {
+                Some(m) => Origin::Keyword {
+                    virtual_: m.virtual_,
+                    newslot: m.newslot,
+                },
+                None => Origin::Plain,
+            },
         };
         let (method, shim) = exported_method(
             &rust_fn.attrs,
@@ -752,7 +790,9 @@ fn exported_method(
     let mut flags = 0x0006u32 | 0x0080 | if recv == Recv::Static { 0x10 } else { 0 };
     match origin {
         Origin::Plain => {}
-        Origin::Keyword => flags |= 0x40,
+        Origin::Keyword { virtual_, newslot } => {
+            flags |= if virtual_ { 0x40 } else { 0 } | (if newslot { 0x100 } else { 0 });
+        }
         Origin::Trait { base: _, iface } => {
             flags |= if iface { 0x40 | 0x20 | 0x100 } else { 0x40 };
         }
@@ -780,12 +820,13 @@ fn exported_method(
     if let Some(n) = kvs.take_int_with_names("flags", METHOD_FLAGS)? {
         flags = n as u32;
     }
-    // Virtual dispatch needs an instance to dispatch on.
-    if flags & 0x10 != 0 && flags & 0x40 != 0 {
+    // Virtual dispatch needs an instance to dispatch on, and a vtable
+    // slot to claim or fill - a static method has neither.
+    if flags & 0x10 != 0 && flags & (0x40 | 0x100) != 0 {
         return Err(syn::Error::new(
             fn_span,
-            "`virtual` and `static` are mutually exclusive: a static method has no \
-             instance to dispatch on",
+            "`virtual`/`new` and `static` are mutually exclusive: a static method \
+             has no instance to dispatch on and no vtable slot",
         ));
     }
     // The static bit must agree with the signature however it was set.
@@ -813,7 +854,7 @@ fn exported_method(
         Some((s, span)) => Some(parse::parse_override(&s).map_err(|e| syn::Error::new(span, e))?),
         None => match origin {
             Origin::Trait { base, .. } => Some(format!("{base}::{}", sig.ident)),
-            Origin::Plain | Origin::Keyword => None,
+            Origin::Plain | Origin::Keyword { .. } => None,
         },
     };
     let symbol_attr = kvs.take_symbol("symbol")?;
