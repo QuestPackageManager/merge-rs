@@ -7,7 +7,24 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-fn fixture(name: &str, sources: &[(&str, &str)]) -> PathBuf {
+/// A fixture tree, deleted when the test ends (fixtures live in the temp
+/// directory; without this they would pile up there one per test per run).
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture(name: &str, sources: &[(&str, &str)]) -> TempDir {
     let dir = std::env::temp_dir().join(format!("merge-rs-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     for (file, text) in sources {
@@ -15,10 +32,10 @@ fn fixture(name: &str, sources: &[(&str, &str)]) -> PathBuf {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    dir
+    TempDir(dir)
 }
 
-fn emit(name: &str, sources: &[(&str, &str)], code_file: Option<&str>) -> (PathBuf, PathBuf) {
+fn emit(name: &str, sources: &[(&str, &str)], code_file: Option<&str>) -> (TempDir, PathBuf) {
     let dir = fixture(name, sources);
     let out = dir.join("out");
     mergegen::scan::emit(&dir, &out, code_file).unwrap();
