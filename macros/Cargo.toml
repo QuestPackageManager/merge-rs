@@ -2,7 +2,7 @@
 name = "merge-rs-macros"
 version = "0.1.0"
 edition = "2024"
-description = "Procedural macros for merge-rs: build-time il2cpp type declarations for the Merge qmod"
+description = "Procedural macros for merge-rs: declare il2cpp types for the Merge qmod (validation side; manifests are emitted by mergegen in build scripts)"
 license = "MIT"
 repository = "https://github.com/QuestPackageManager/merge-rs"
 
@@ -10,6 +10,7 @@ repository = "https://github.com/QuestPackageManager/merge-rs"
 proc-macro = true
 
 [dependencies]
+mergegen = { path = "..", version = "0.1.0" }
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }

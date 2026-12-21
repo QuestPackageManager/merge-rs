@@ -1,4 +1,8 @@
 [toolchain]
-# Stable: this crate is pure Rust logic (no bindgen, no libil2cpp FFI codegen),
-# matching the SongCore rust/song_load_rs practice of keeping il2cpp out.
-channel = "stable"
+# The pure-Rust side (mergegen, macros) needs no nightly features, but the
+# `cordl_mod` example builds against libil2cpp (quest-hook-rs), which uses
+# `#![feature(...)]`. This is the same pin bs-cordl-rust itself uses, so
+# the bindings and this workspace always compile against one compiler.
+channel = "nightly-2026-08-13"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

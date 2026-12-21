@@ -1,0 +1,20 @@
+[package]
+name = "merge-rs-ffi"
+version = "0.1.0"
+edition = "2024"
+description = "runtime access to the Merge C ABI (libmerge.so) for merge-rs mods: safe wrappers over bindgen-generated merge-capi bindings, plus the whole binding-generation pipeline"
+license = "MIT"
+repository = "https://github.com/QuestPackageManager/merge-rs"
+
+[build-dependencies]
+bindgen = { version = "0.72", default-features = false, features = ["runtime"] }
+quest_build_helper = { git = "https://github.com/QuestPackageManager/quest-hook-rs.git", branch = "master", package = "quest_build_helper" }
+serde_json = "1"
+
+[features]
+default = []
+# Compile the runtime C ABI module: runs the binding pipeline (qpm2
+# restore + bindgen of the capi header) and exposes the wrappers.
+# Opt-in because the wrappers call into the Merge runtime, which exists
+# only for the game's target; without it the crate compiles everywhere.
+ffi = []

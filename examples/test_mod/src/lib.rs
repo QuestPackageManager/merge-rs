@@ -1,89 +1,90 @@
-//! Example mod: a custom `TestBehaviour` type with one native-backed method
-//! and one declaration-only method, declared entirely through merge-rs
-//! macros and emitted into `merge_types.json` at build time.
-//!
-//! Build the mod:
+//! Example mod: custom types declared entirely through merge-rs macros,
+//! naming types with plain manifest strings. See the sibling `cordl_mod`
+//! example for the same declarations against generated bindings.
 //!
 //! ```sh
+//! # builds the cdylib and writes merge_types.json into its OUT_DIR
 //! cargo ndk -t arm64-v8a build --release
 //! ```
 //!
-//! Emit the manifest (host build, links this crate's lib):
-//!
-//! ```sh
-//! cargo run -p test_mod --bin merge_manifest -- merge_types.test_mod.json libtest_mod.so
-//! ```
-//!
-//! Ship `libtest_mod.so` + `merge_types.test_mod.json` in the qmod; Merge's
-//! `LoadAll` finds the manifest in the mods directory before il2cpp
-//! registers any metadata and creates the type.
+//! The manifests land in `$(cargo env MERGE_MANIFEST_DIR)`; ship
+//! `libtest_mod.so` + `merge_types.json` in the qmod. Merge's `LoadAll`
+//! finds the manifest in the mods directory before il2cpp registers any
+//! metadata and creates the types.
 
 #![allow(non_snake_case)]
 
-use merge_rs::{CustomType, merge_impl};
+use merge_rs_macros::merge_type;
 
-/// A class in a new `TestMod` image, parented to an existing game type,
-/// with an interface. The declared fields are laid out by il2cpp when the
-/// class is first used - no manual size math.
-#[derive(CustomType)]
-#[merge(
-    assembly = "TestMod",
-    namespace = "TestMod",
-    parent = "UnityEngine.Component",
-    interfaces = ["System.IDisposable"],
-)]
-pub struct TestBehaviour {
-    /// Inferred: `int32`.
-    pub amount: i32,
-    /// Explicit manifest ref (the Rust type is a placeholder).
-    #[merge(type = "System.String")]
-    pub label: *const core::ffi::c_void,
-    #[merge(type = "UnityEngine.Transform")]
-    pub transform: *const core::ffi::c_void,
+/// Local stand-in for the C# `System.IDisposable` that `TestBehaviour`
+/// declares below. `implements` requires a matching `trait impl`, and
+/// implementing a real trait type-checks the exported signature.
+pub trait IDisposable {
+    fn Dispose(&self);
 }
 
-/// A plain value type with two fields.
-#[derive(CustomType)]
-#[merge(
-    assembly = "TestMod",
-    namespace = "TestMod",
-    type_enum = "valuetype",
-    value_type = true
-)]
-pub struct TestPair {
-    pub a: i32,
-    pub b: f32,
-}
-
-#[merge_impl]
-impl TestBehaviour {
-    /// Manifest method `GetAmount`, backed by this exact export: Merge
-    /// `dlsym`s `TestBehaviour_GetAmount` from `codeFile` and uses it as the
-    /// method pointer. Raw pointers stand in for `this` because a
-    /// `#[no_mangle]` fn cannot take `&self`.
-    #[merge_method(
-        flags = 0x6 | 0x80 | 0x100, // public | hidebysig | virtual
-        overrides = "UnityEngine.Component::Finalize",
-    )]
-    #[unsafe(no_mangle)]
-    pub extern "C" fn TestBehaviour_GetAmount(_this: *mut core::ffi::c_void) -> i32 {
-        42
+merge_type! {
+    /// A class in a new `TestMod` image, parented to an existing game type,
+    /// with an interface. The declared fields are laid out by il2cpp when
+    /// the class is first used - no manual size math. `export impl` methods
+    /// get generated `extern "C"` shims; the bodies are plain safe Rust.
+    #[merge("TestMod", "TestMod", parent = "UnityEngine.Component",
+            implements = ["System.IDisposable"])]
+    pub class TestBehaviour {
+        /// Inferred: `int32`.
+        pub amount: i32,
+        /// Explicit manifest ref (the Rust type is a placeholder).
+        #[merge(type = "System.String")]
+        pub label: *const core::ffi::c_void,
+        #[merge(type = "UnityEngine.Transform")]
+        pub transform: *const core::ffi::c_void,
     }
 
-    /// Declaration-only: `symbol = false` gives the manifest method a null
-    /// implementation; hook or implement it later through quest-hook-rs.
-    #[merge_method(name = "Dispose", symbol = false)]
-    pub fn Dispose(&self) {}
+    export impl TestBehaviour {
+        /// Virtual override of `System.Object::Finalize` (the nearest
+        /// base that really declares a virtual here - Unity's message
+        /// methods are not virtual), flagged explicitly; Merge dlsym's
+        /// the generated `__merge_TestBehaviour_GetAmount` shim from
+        /// `codeFile` and uses it as the method pointer.
+        #[merge(virtual, newslot, overrides = "System.Object::Finalize")]
+        pub fn GetAmount(&self) -> i32 {
+            self.amount
+        }
+
+        /// Static (no receiver): the C# method takes no instance and the
+        /// default flags carry the Static bit.
+        pub fn Create(amount: i32) -> TestBehaviour {
+            TestBehaviour {
+                amount,
+                label: core::ptr::null(),
+                transform: core::ptr::null(),
+            }
+        }
+    }
+
+    /// `implements = ["System.IDisposable"]` requires this block: the
+    /// declared interface's methods are exported as overrides of
+    /// `System.IDisposable::Dispose`.
+    trait impl IDisposable for TestBehaviour {
+        fn Dispose(&self) {
+            // Real teardown would go here.
+        }
+    }
 }
 
-/// Proof that the optional runtime `ffi` feature links: referencing any
-/// wrapper pulls the C ABI symbols in, and `libmerge.so` becomes a real
-/// `DT_NEEDED` entry resolved against scotland2's loaded instance.
-#[cfg(all(target_os = "android", feature = "ffi"))]
-#[unsafe(no_mangle)]
-pub extern "C" fn test_mod_ffi_smoke() -> i32 {
-    unsafe {
-        merge_rs::ffi::initialize();
-        merge_rs::ffi::find_type_definition_index("System", "Object")
+impl TestBehaviour {
+    /// Plain Rust: never exported, never in the manifest.
+    pub fn doubled(&self) -> i32 {
+        self.amount * 2
+    }
+}
+
+merge_type! {
+    /// A plain value type with two fields: the `struct` keyword already
+    /// spells that (`type_enum`/`value_type` exist for corner cases).
+    #[merge(assembly = "TestMod", namespace = "TestMod")]
+    pub struct TestPair {
+        pub a: i32,
+        pub b: f32,
     }
 }

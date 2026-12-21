@@ -1,13 +1,24 @@
 {
   "$schema": "https://raw.githubusercontent.com/QuestPackageManager/QPM.CLI/refs/heads/main/qpm.toolchain.schema.json",
   "compileOptions": {
-    "includePaths": [],
+    "includePaths": [
+      "extern/includes/flamingo/",
+      "extern/includes/scotland2/"
+    ],
     "systemIncludes": [
+      "extern/includes/fmt/",
       "extern/includes/libil2cpp/libil2cpp",
       "extern/includes/libil2cpp/external/baselib/Include",
-      "extern/includes/libil2cpp/external/baselib/Platforms/Android/Include"
+      "extern/includes/libil2cpp/external/baselib/Platforms/Android/Include",
+      "extern/includes/paper2_scotland2/utfcpp/source",
+      "extern/includes/reflectcpp/",
+      "extern/includes/reflectcpp/rfl/thirdparty"
     ],
-    "cppFlags": [],
+    "cppFlags": [
+      "-Wno-extra-qualification",
+      "-DFLAMINGO_LOG_STANDALONE",
+      "-DFMT_HEADER_ONLY"
+    ],
     "cFlags": []
   },
   "externDir": "extern",
@@ -18,6 +29,25 @@
   "packageId": "merge_rs",
   "packageVersion": "0.1.0",
   "linkedBinaries": {
-    "libil2cpp": []
+    "flamingo": [
+      "extern/libs/libflamingo.so"
+    ],
+    "reflectcpp": [
+      "extern/libs/libreflectcpp.so"
+    ],
+    "fmt": [],
+    "scotland2": [
+      "extern/libs/libsl2.so"
+    ],
+    "merge": [
+      "extern/libs/libmerge.so"
+    ],
+    "libil2cpp": [],
+    "beatsaber-hook": [
+      "extern/libs/libbeatsaber-hook.so"
+    ],
+    "paper2_scotland2": [
+      "extern/libs/libpaper2_scotland2.so"
+    ]
   }
 }

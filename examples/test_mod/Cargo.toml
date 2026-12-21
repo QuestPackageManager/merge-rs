@@ -7,16 +7,9 @@ license = "MIT"
 publish = false
 
 [dependencies]
-merge-rs = { path = "../.." }
-# merge-rs's derive registers through linkme distributed slices, which the
-# consuming crate must depend on directly.
-linkme = "0.3"
-# emit_manifest_main!'s clap CLI expands to ::clap paths.
-clap = { version = "4", features = ["derive"] }
-
-[features]
-# Runtime Merge C ABI access (see merge-rs's `ffi` feature).
-ffi = ["merge-rs/ffi"]
+merge-rs-macros = { path = "../../macros" }
+[build-dependencies]
+mergegen = { path = "../.." }
 
 [lib]
 name = "test_mod"

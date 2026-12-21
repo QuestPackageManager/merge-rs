@@ -4,7 +4,7 @@
   "id": "merge_rs",
   "version": "0.1.0",
   "additionalData": {
-    "description": "Rust derive macros declaring il2cpp types at build time, exported as merge_types.json manifests for the Merge qmod",
+    "description": "Workspace tooling manifest (libil2cpp headers + merge payload + NDK for the ffi build); merge-rs is a pure Rust library and is never packaged as a qmod",
     "author": "Fernthedev",
     "license": "MIT",
     "url": "https://github.com/QuestPackageManager/merge-rs"
@@ -24,6 +24,10 @@
   "dependencies": {
     "libil2cpp": {
       "versionRange": "^39.0.1",
+      "qmod": "none"
+    },
+    "merge": {
+      "versionRange": "^0.1.0",
       "qmod": "none"
     }
   },

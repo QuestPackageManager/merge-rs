@@ -1,0 +1,1030 @@
+//! The `merge_type!` block: one declaration unit for a Merge custom type.
+//!
+//! ```ignore
+//! merge_type! {
+//!     // `overrides` needs a parent that really declares the method
+//!     // `virtual` (Zenject's abstract `Context` does; MonoBehaviour's
+//!     // message methods like Start/Awake do NOT - export those plainly).
+//!     #[merge("MyMod", "MyNamespace")]
+//!     pub class Foo : bs_cordl::Zenject::Context {
+//!         x: Gc<Il2CppString>,
+//!     }
+//!
+//!     export impl Foo {
+//!         fn Awake(&self) { .. }              // instance method (plain export)
+//!         fn Make() -> Foo { .. }             // no receiver => C# static
+//!     }
+//!
+//!     trait impl crate::traits::Context for Foo {
+//!         fn InstallInstallers(&mut self) { .. } // exported + override-linked
+//!     }
+//! }
+//! ```
+//!
+//! * the **struct** declares the manifest type (fields, parent, interfaces);
+//! * **`export impl`** blocks contain the IL2CPP-visible methods: the macro
+//!   emits them as plain Rust *and* generates a `#[unsafe(no_mangle)]
+//!   extern "C"` shim per method whose symbol lands in the manifest -
+//!   Merge `dlsym`s the shim, so the body can use safe Rust (`&self`,
+//!   `Gc<T>`) freely;
+//! * **`trait impl`** blocks are exported too, and each method's
+//!   `overrides` is filled from the trait path (which must name the
+//!   declared parent or one of the declared interfaces); emitting the real
+//!   `impl Trait for Type` also type-checks every signature;
+//! * anything else (plain `impl Foo`, other items) does not belong in the
+//!   block - write it outside, where Merge cannot see it.
+//!
+//! The receiver decides static-ness: a Rust receiver means an instance
+//! method (the shim passes the raw instance pointer back in); no receiver
+//! means a C# static (the shim takes no instance argument). Default
+//! method flags: Public | HideBySig (0x86), plus Static (0x10) for statics.
+//! The default symbol is [`symbol`], called by both the macro (which emits
+//! the shim) and the build-script scanner (which writes the manifest), so
+//! the two cannot drift.
+
+use proc_macro2::{Ident, Span};
+use quote::quote;
+use syn::parse::{Parse, ParseStream};
+use syn::spanned::Spanned;
+use syn::{FnArg, ItemImpl, ItemStruct, Pat, ReturnType, Signature, Type};
+
+use crate::attrs::Kvs;
+use crate::model::{Decl, Method, Param};
+use crate::parse;
+
+/// Options of `#[merge(...)]` on an exported method.
+const METHOD_ALLOWED: &[&str] = &["name", "flags", "iflags", "symbol", "overrides"];
+
+/// A parsed `merge_type!` block, ready to expand.
+pub struct Def {
+    /// The manifest declaration (container options, fields, methods).
+    pub decl: Decl,
+    /// The struct with its `#[merge(...)]` helper stripped, as emitted.
+    pub item: ItemStruct,
+    /// The emitted impl blocks (helper attributes stripped).
+    pub impls: Vec<ItemImpl>,
+    /// Generated export shims, one per exported method.
+    pub shims: Vec<Shim>,
+}
+
+/// One exported method: everything the macro needs to emit its shim.
+pub struct Shim {
+    /// The `#[unsafe(no_mangle)]` symbol (`__merge_Foo_Make`).
+    pub symbol: String,
+    /// The full qualified call expression path, `<Foo as Trait>::name` or
+    /// `Foo::name` (an expression path: a bare `<T as Trait>` is a type,
+    /// not a path, so the method segment is part of it).
+    pub qualified: syn::ExprPath,
+    /// The declared struct, for casting the raw instance pointer.
+    pub struct_ident: Ident,
+    /// The exported method's (generic-free) signature.
+    pub sig: Signature,
+    /// Manifest parameter names, in signature order.
+    pub arg_names: Vec<Ident>,
+    /// How the shim passes the instance (`None` for statics).
+    pub recv: Recv,
+}
+
+/// How an exported method receives the instance, translated to the shim's
+/// raw `*mut c_void` first parameter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Recv {
+    /// C# static: no instance parameter.
+    Static,
+    /// `&self` / `&mut self`: the shim reborrows `&mut *(_this.cast())`
+    /// (which coerces down to `&self`).
+    Borrow,
+    /// `self` by value: the shim moves out with `ptr::read`.
+    Value,
+}
+
+impl Parse for Def {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let (mut item, is_class, inherit) = item_struct_or_class(input)?;
+        let is_merge = |a: &&syn::Attribute| a.path().is_ident("merge");
+        let attrs: Vec<syn::Attribute> = item.attrs.iter().filter(is_merge).cloned().collect();
+        let mut decl =
+            parse::decl_from(&attrs, &item.ident, &struct_data(&item), is_class, &inherit)?;
+        // The helper attributes are consumed here; everything else passes
+        // on. (A function-like macro has no helper-attribute registration,
+        // so they must not survive into the output.)
+        item.attrs.retain(|a| !a.path().is_ident("merge"));
+        for field in item.fields.iter_mut() {
+            field.attrs.retain(|a| !a.path().is_ident("merge"));
+        }
+
+        let mut impls = Vec::new();
+        let mut shims = Vec::new();
+        // Last path segments of the `trait impl` blocks, to require every
+        // declared interface to have one.
+        let mut implemented: Vec<String> = Vec::new();
+        while !input.is_empty() {
+            let kind = block_kind(input)?;
+            let ahead = input.fork();
+            let _: Vec<syn::Attribute> = ahead.call(syn::Attribute::parse_outer)?;
+            let (mut item_impl, virtuals) = match kind {
+                BlockKind::Export => {
+                    parse_export_kw(&ahead)?;
+                    parse_impl_virtual(&ahead)?
+                }
+                BlockKind::Trait => {
+                    ahead.parse::<syn::Token![trait]>()?;
+                    let (mut item_impl, virtuals) = parse_impl_virtual(&ahead)?;
+                    for item in &mut item_impl.items {
+                        if let syn::ImplItem::Fn(f) = item {
+                            f.vis = syn::Visibility::Inherited;
+                        }
+                    }
+                    (item_impl, virtuals)
+                }
+            };
+            syn::parse::discouraged::Speculative::advance_to(input, &ahead);
+
+            let trait_base = match kind {
+                BlockKind::Export => None,
+                BlockKind::Trait => {
+                    let trait_path = trait_impl_path(&item_impl)?;
+                    let trait_name = trait_path
+                        .segments
+                        .last()
+                        .map(|s| s.ident.to_string())
+                        .unwrap_or_default();
+                    let (base, is_interface) = resolve_trait_base(&decl, &trait_name)?;
+                    implemented.push(trait_name);
+                    Some((base, is_interface))
+                }
+            };
+            let (methods, exported) = export_methods(
+                &mut item_impl,
+                &item.ident,
+                &decl.name,
+                trait_base.as_ref().map(|(b, i)| (b.as_str(), *i)),
+                &virtuals,
+                &mut decl.type_checks,
+            )?;
+            decl.methods.extend(methods);
+            shims.extend(exported);
+            impls.push(item_impl);
+        }
+
+        // `implements` is a promise the manifest makes to the runtime: the
+        // type fills the interface's method slots. Every interface must
+        // therefore carry a `trait impl` block exporting its methods, or
+        // the declared type loads with dangling interface slots.
+        for iface in &decl.interfaces {
+            let want = base_name(iface.rsplit('.').next().unwrap_or(iface));
+            if !implemented.iter().any(|t| base_name(t) == want) {
+                return Err(syn::Error::new_spanned(
+                    &item.ident,
+                    format!(
+                        "`{}` declares `implements = [\"{iface}\"]`, but no `trait impl ...` \
+                         block for `{want}` exports its methods; implement the interface (or \
+                         drop it from `implements`), or the runtime type has no implementation \
+                         for it",
+                        item.ident
+                    ),
+                ));
+            }
+        }
+
+        Ok(Self {
+            decl,
+            item,
+            impls,
+            shims,
+        })
+    }
+}
+
+enum BlockKind {
+    Export,
+    Trait,
+}
+
+/// Classify the next block (`export impl ...` / `impl Trait for ...`),
+/// without consuming, and reject anything else with the helpful message.
+fn block_kind(input: ParseStream) -> syn::Result<BlockKind> {
+    let ahead = input.fork();
+    if ahead.call(syn::Attribute::parse_outer).is_ok() {
+        // Probes run on forks so a failed attempt leaves `ahead` unmoved.
+        // (`export` lexes as an identifier; `trait` is a keyword.)
+        if parse_export_kw(&ahead.fork()).is_ok() {
+            return Ok(BlockKind::Export);
+        }
+        let probe = ahead.fork();
+        if probe.parse::<syn::Token![trait]>().is_ok() && takes_trait_impl(&probe) {
+            return Ok(BlockKind::Trait);
+        }
+    }
+    let unknown: proc_macro2::TokenStream = input.parse()?;
+    Err(syn::Error::new_spanned(
+        unknown,
+        "merge_type! takes the struct, `export impl`, and `trait impl` \
+         blocks only; put plain impls and helpers outside the block",
+    ))
+}
+
+/// Parse an `impl` block, accepting merge's `virtual` keyword on method
+/// signatures (`virtual fn`, in either order around `pub`). `virtual` is
+/// a Rust reserved word that `syn` rejects, so the body's top-level
+/// tokens are rebuilt without it and the marked method names come back
+/// for the flag layer to OR in (identical in effect to `#[merge(virtual)]`
+/// and implied by every `trait impl` method anyway).
+fn parse_impl_virtual(input: ParseStream) -> syn::Result<(ItemImpl, Vec<Ident>)> {
+    use proc_macro2::Delimiter;
+    use proc_macro2::TokenTree;
+    let mut toks: Vec<TokenTree> = Vec::new();
+    let mut virtuals: Vec<Ident> = Vec::new();
+    while !input.is_empty() {
+        let tt: TokenTree = input.parse()?;
+        let g = match &tt {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => g,
+            _ => {
+                toks.push(tt);
+                continue;
+            }
+        };
+        let trees: Vec<TokenTree> = g.stream().into_iter().collect();
+        let mut body: Vec<TokenTree> = Vec::with_capacity(trees.len());
+        let mut i = 0;
+        while i < trees.len() {
+            if let TokenTree::Ident(id) = &trees[i]
+                && id == "virtual"
+            {
+                // Look ahead across visibility/qualifiers (`pub`,
+                // `pub(crate)`, `const`, ...) for the `fn` this marks.
+                let mut j = i + 1;
+                while let Some(next) = trees.get(j) {
+                    match next {
+                        TokenTree::Ident(w)
+                            if w == "pub"
+                                || w == "const"
+                                || w == "async"
+                                || w == "unsafe"
+                                || w == "extern" =>
+                        {
+                            j += 1;
+                            if trees.get(j).is_some_and(|p| {
+                                matches!(p, TokenTree::Group(pg)
+                                    if pg.delimiter() == Delimiter::Parenthesis)
+                            }) {
+                                j += 1;
+                            }
+                        }
+                        TokenTree::Ident(f) if f == "fn" => break,
+                        _ => break,
+                    }
+                }
+                let marks_fn = trees
+                    .get(j)
+                    .is_some_and(|t| matches!(t, TokenTree::Ident(f) if f == "fn"));
+                if marks_fn {
+                    if let Some(TokenTree::Ident(name)) = trees.get(j + 1) {
+                        virtuals.push(name.clone());
+                    }
+                    // Drop the keyword; Rust never sees it.
+                    i += 1;
+                    continue;
+                }
+            }
+            body.push(trees[i].clone());
+            i += 1;
+        }
+        let mut rebuilt = proc_macro2::Group::new(
+            Delimiter::Brace,
+            body.into_iter().collect::<proc_macro2::TokenStream>(),
+        );
+        rebuilt.set_span(g.span());
+        toks.push(TokenTree::Group(rebuilt));
+        break;
+    }
+    let item: ItemImpl = syn::parse2(toks.into_iter().collect())?;
+    Ok((item, virtuals))
+}
+
+/// Parse a `struct` item, accepting merge's `class` keyword for reference
+/// types (`pub class Foo { ... }`). `class` is a Rust reserved word, so
+/// `syn` never parses it as an identifier and `Token![class]` does not
+/// exist; the item's tokens are collected until the declaration's body,
+/// with the keyword swapped for `struct` before parsing. Everything past
+/// the keyword is ordinary Rust and checked by `ItemStruct::parse`.
+fn item_struct_or_class(
+    input: ParseStream,
+) -> syn::Result<(ItemStruct, bool, Vec<parse::InheritEntry>)> {
+    use proc_macro2::TokenTree;
+    let mut toks: Vec<TokenTree> = Vec::new();
+    let mut is_class = false;
+    let mut saw_kw = false;
+    while !input.is_empty() {
+        let tt: TokenTree = input.parse()?;
+        match &tt {
+            // The declaration keyword, swapped when it is merge's `class`.
+            TokenTree::Ident(id) if !saw_kw && id == "class" => {
+                is_class = true;
+                saw_kw = true;
+                // A keyword ident cannot be built with `Ident::new`, but a
+                // token stream may carry one; `quote!` bakes the `struct`
+                // keyword at compile time.
+                toks.extend(quote::quote!(struct));
+                continue;
+            }
+            TokenTree::Ident(id)
+                if !saw_kw && (id == "struct" || id == "enum" || id == "union") =>
+            {
+                saw_kw = true;
+            }
+            // The named-fields body (or the enum-like bodies that fail
+            // below) closes the item; `;` closes unit and tuple structs.
+            TokenTree::Group(g) if saw_kw && g.delimiter() == proc_macro2::Delimiter::Brace => {
+                toks.push(tt);
+                break;
+            }
+            TokenTree::Punct(p) if p.as_char() == ';' => {
+                toks.push(tt);
+                break;
+            }
+            _ => {}
+        }
+        toks.push(tt);
+    }
+    let inherit = split_inherit_clause(&mut toks)?;
+    let item: ItemStruct = syn::parse2(toks.into_iter().collect())?;
+    Ok((item, is_class, inherit))
+}
+
+/// Split a `Name: Parent, Interface, ...` inheritance clause out of a
+/// collected declaration's tokens (removing it, so what is left parses as
+/// an ordinary Rust struct) and parse the entries. The scan is purely
+/// token-level: `:` at angle-bracket depth zero starts the clause (which
+/// a top-level `where` or the item terminator ends), and `->` inside
+/// generic bounds is skipped so its `>` cannot fake a close.
+fn split_inherit_clause(
+    toks: &mut Vec<proc_macro2::TokenTree>,
+) -> syn::Result<Vec<parse::InheritEntry>> {
+    use proc_macro2::TokenTree;
+    let depth_of = |t: &TokenTree, d: usize| -> usize {
+        match t {
+            TokenTree::Punct(p) if p.as_char() == '<' => d + 1,
+            TokenTree::Punct(p) if p.as_char() == '>' => d.saturating_sub(1),
+            _ => d,
+        }
+    };
+    let arrow_at = |i: usize| {
+        matches!(&toks[i], TokenTree::Punct(p) if p.as_char() == '-')
+            && toks
+                .get(i + 1)
+                .is_some_and(|n| matches!(n, TokenTree::Punct(np) if np.as_char() == '>'))
+    };
+    let mut depth = 0usize;
+    let mut colon: Option<usize> = None;
+    let mut i = 0;
+    while i < toks.len() {
+        if arrow_at(i) {
+            i += 2;
+            continue;
+        }
+        if matches!(&toks[i], TokenTree::Punct(p) if p.as_char() == ':') && depth == 0 {
+            colon = Some(i);
+            break;
+        }
+        depth = depth_of(&toks[i], depth);
+        i += 1;
+    }
+    let Some(colon) = colon else {
+        return Ok(Vec::new());
+    };
+    // The clause ends at a top-level `where` or the item terminator (the
+    // always-last token, which is never part of the clause).
+    let mut d = 0usize;
+    let mut end = colon + 1;
+    while end + 1 < toks.len() {
+        if arrow_at(end) {
+            end += 2;
+            continue;
+        }
+        if matches!(&toks[end], TokenTree::Ident(id) if id == "where") && d == 0 {
+            break;
+        }
+        d = depth_of(&toks[end], d);
+        end += 1;
+    }
+    // Split the region at top-level commas.
+    let mut entries: Vec<parse::InheritEntry> = Vec::new();
+    let mut cur: Vec<TokenTree> = Vec::new();
+    let mut d = 0usize;
+    let mut j = colon + 1;
+    while j < end {
+        if arrow_at(j) {
+            cur.push(toks[j].clone());
+            cur.push(toks[j + 1].clone());
+            j += 2;
+            continue;
+        }
+        if matches!(&toks[j], TokenTree::Punct(p) if p.as_char() == ',') && d == 0 {
+            entries.push(parse_entry(std::mem::take(&mut cur))?);
+            j += 1;
+            continue;
+        }
+        d = depth_of(&toks[j], d);
+        cur.push(toks[j].clone());
+        j += 1;
+    }
+    if !cur.is_empty() || entries.is_empty() {
+        entries.push(parse_entry(cur)?);
+    }
+    toks.drain(colon..end);
+    Ok(entries)
+}
+
+fn parse_entry(toks: Vec<proc_macro2::TokenTree>) -> syn::Result<parse::InheritEntry> {
+    let ts: proc_macro2::TokenStream = toks.into_iter().collect();
+    if ts.is_empty() {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "expected a parent or interface (`: Parent, Interface, ...`)",
+        ));
+    }
+    syn::parse2::<parse::InheritEntry>(ts.clone()).map_err(|_| {
+        syn::Error::new_spanned(
+            ts,
+            "inheritance entries are binding paths (`Ns::Type`) or manifest strings",
+        )
+    })
+}
+
+/// What makes a method virtual in the runtime type's method table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin<'a> {
+    /// Plain exported method.
+    Plain,
+    /// `virtual fn` on the signature.
+    Keyword,
+    /// `trait impl` method: fills the named trait type's slot (interface
+    /// implementation vs parent virtual).
+    Trait {
+        /// Metadata name of the trait type being implemented.
+        base: &'a str,
+        iface: bool,
+    },
+}
+
+/// `MethodAttributes` bits spellable by name as bare options or in
+/// `flags =` expressions (`#[merge(virtual, final)]`,
+/// `flags = virtual | 0x100`). Access bits are alternatives; the default
+/// is `public`, and `static` is implied by - and checked against - the
+/// signature's receiver.
+const METHOD_FLAGS: &[(&str, i64)] = &[
+    ("virtual", 0x40),
+    ("final", 0x20),
+    ("hidebysig", 0x80),
+    ("newslot", 0x100),
+    ("static", 0x10),
+    ("abstract", 0x400),
+    ("specialname", 0x800),
+    ("rtspecialname", 0x1000),
+    ("public", 0x6),
+    ("private", 0x1),
+    ("family", 0x4),
+    ("assembly", 0x2),
+    ("famorassem", 0x3),
+    ("famorasfam", 0x5),
+];
+
+/// The struct's `syn::Data`, for the shared container parser.
+fn struct_data(item: &ItemStruct) -> syn::Data {
+    let fields = match &item.fields {
+        syn::Fields::Named(f) => syn::Fields::Named(syn::FieldsNamed {
+            brace_token: f.brace_token,
+            named: f.named.clone(),
+        }),
+        syn::Fields::Unnamed(f) => syn::Fields::Unnamed(syn::FieldsUnnamed {
+            paren_token: f.paren_token,
+            unnamed: f.unnamed.clone(),
+        }),
+        syn::Fields::Unit => syn::Fields::Unit,
+    };
+    syn::Data::Struct(syn::DataStruct {
+        struct_token: item.struct_token,
+        fields,
+        semi_token: item.semi_token,
+    })
+}
+
+/// `export` is a reserved keyword, so syn has no token for it; match it as
+/// an identifier.
+fn parse_export_kw(input: ParseStream) -> syn::Result<Ident> {
+    let ident: Ident = input.parse()?;
+    if ident == "export" {
+        Ok(ident)
+    } else {
+        Err(syn::Error::new(ident.span(), "expected `export impl`"))
+    }
+}
+
+/// Whether a fork starts with `impl ... for ...` (a trait impl).
+fn takes_trait_impl(input: ParseStream) -> bool {
+    let ahead = input.fork();
+    if ahead.parse::<syn::Token![impl]>().is_err() {
+        return false;
+    }
+    // Skip the trait path, then look for `for`.
+    let _ = syn::Path::parse_mod_style(&ahead);
+    ahead.peek(syn::Token![for])
+}
+
+/// The trait path of an `impl Trait for Type` (checked to be a trait impl
+/// on the plain-named declared struct).
+fn trait_impl_path(item: &ItemImpl) -> syn::Result<syn::Path> {
+    match (&item.trait_, &*item.self_ty) {
+        (Some((_, path, _)), Type::Path(self_ty))
+            if self_ty.qself.is_none() && self_ty.path.segments.len() == 1 =>
+        {
+            Ok(path.clone())
+        }
+        _ => Err(syn::Error::new_spanned(
+            item,
+            "`trait impl` takes `impl TraitPath for TheStruct`",
+        )),
+    }
+}
+
+/// The metadata name a `trait impl`'s methods override, and whether it is
+/// an interface (vs the parent's virtuals): the declared parent's spelling
+/// or the matching declared interface's spelling. Anything else silently
+/// mislinks the method table, so it is an error. Compares last path
+/// segments only (the trait is conventionally a thin local trait, not the
+/// bindings' type, so full spellings differ by design) and strips generic
+/// arity (`IDictionary_2` implements ``IDictionary`2``).
+fn resolve_trait_base(decl: &Decl, trait_name: &str) -> syn::Result<(String, bool)> {
+    if let Some(parent) = &decl.parent
+        && base_name(parent.rsplit('.').next().unwrap_or(parent)) == base_name(trait_name)
+    {
+        return Ok((parent.clone(), false));
+    }
+    if let Some(iface) = decl
+        .interfaces
+        .iter()
+        .find(|i| base_name(i.rsplit('.').next().unwrap_or(i)) == base_name(trait_name))
+    {
+        return Ok((iface.clone(), true));
+    }
+    Err(syn::Error::new(
+        Span::call_site(),
+        format!(
+            "`trait impl {trait_name} for {}` overrides methods of `{trait_name}`, but `{}` \
+             declares it neither as the parent (`{}`) nor in `implements = {:?}`; point the \
+             block at the parent or a declared interface",
+            decl.name,
+            decl.name,
+            decl.parent.as_deref().unwrap_or("none"),
+            decl.interfaces,
+        ),
+    ))
+}
+
+/// A type name without generic arity: ``List`1`` and `List_1` both spell
+/// the definition `List`.
+fn base_name(name: &str) -> &str {
+    let name = name.split('`').next().unwrap_or(name);
+    match name.rfind('_') {
+        Some(i) if i > 0 && name[i + 1..].bytes().all(|b| b.is_ascii_digit()) => &name[..i],
+        _ => name,
+    }
+}
+
+/// Convert every method of one impl block into a manifest method plus a
+/// generated shim, stripping helper attributes for emission.
+/// `trait_base` is the metadata name of the trait (and whether it is an
+/// interface), for `overrides` and the implementation flags.
+fn export_methods(
+    item: &mut ItemImpl,
+    struct_ident: &Ident,
+    decl_name: &str,
+    trait_base: Option<(&str, bool)>,
+    virtuals: &[Ident],
+    type_checks: &mut Vec<syn::ExprPath>,
+) -> syn::Result<(Vec<Method>, Vec<Shim>)> {
+    match &*item.self_ty {
+        Type::Path(p)
+            if p.qself.is_none()
+                && p.path.segments.len() == 1
+                && p.path.segments[0].ident == *struct_ident => {}
+        other => {
+            return Err(syn::Error::new_spanned(
+                other,
+                "merge_type! impls must target the declared struct by plain name",
+            ));
+        }
+    }
+    let trait_path = trait_base
+        .is_some()
+        .then(|| trait_impl_path(item))
+        .transpose()?;
+
+    let mut methods = Vec::new();
+    let mut shims = Vec::new();
+    for impl_item in &mut item.items {
+        let syn::ImplItem::Fn(rust_fn) = impl_item else {
+            return Err(syn::Error::new_spanned(
+                impl_item,
+                "exported impls contain methods only",
+            ));
+        };
+        // Fully qualified call path: `<Foo as Trait>::name` for trait
+        // impls, `Foo::name` otherwise; the qualified form also
+        // disambiguates when inherent and trait fns share a name.
+        let fn_ident = &rust_fn.sig.ident;
+        let qualified: syn::ExprPath = match (&trait_path, &item.self_ty) {
+            (Some(p), ty) => syn::parse_quote!(<#ty as #p>::#fn_ident),
+            (None, _) => syn::parse_quote!(#struct_ident::#fn_ident),
+        };
+        let origin = match trait_base {
+            Some((base, iface)) => Origin::Trait { base, iface },
+            // A `trait impl` block's virtual bit is implied; otherwise the
+            // signature's `virtual` keyword may set it.
+            None if virtuals.contains(&rust_fn.sig.ident) => Origin::Keyword,
+            None => Origin::Plain,
+        };
+        let (method, shim) = exported_method(
+            &rust_fn.attrs,
+            &rust_fn.sig,
+            decl_name,
+            struct_ident,
+            qualified,
+            origin,
+            type_checks,
+        )?;
+        methods.push(method);
+        shims.push(shim);
+        // Helper attributes are manifest inputs, not real Rust attributes.
+        rust_fn.attrs.retain(|a| !a.path().is_ident("merge"));
+        for arg in &mut rust_fn.sig.inputs {
+            if let FnArg::Typed(t) = arg {
+                t.attrs.retain(|a| !a.path().is_ident("merge"));
+            }
+        }
+    }
+    Ok((methods, shims))
+}
+
+/// One exported method: manifest data + shim blueprint.
+fn exported_method(
+    attrs: &[syn::Attribute],
+    sig: &Signature,
+    decl_name: &str,
+    struct_ident: &Ident,
+    qualified: syn::ExprPath,
+    origin: Origin<'_>,
+    type_checks: &mut Vec<syn::ExprPath>,
+) -> syn::Result<(Method, Shim)> {
+    let fn_span = sig.ident.span();
+    if sig.unsafety.is_some() || sig.asyncness.is_some() || sig.variadic.is_some() {
+        return Err(syn::Error::new(
+            fn_span,
+            "exported methods cannot be unsafe, async, or variadic \
+             (the generated shim is the unsafe boundary)",
+        ));
+    }
+    if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
+        return Err(syn::Error::new(
+            sig.generics.span(),
+            "exported methods cannot be generic",
+        ));
+    }
+
+    // The receiver decides static-ness and how the instance arrives.
+    let recv = match sig.inputs.first() {
+        Some(FnArg::Receiver(r)) => {
+            if r.colon_token.is_some() {
+                return Err(syn::Error::new_spanned(
+                    r,
+                    "typed `self` receivers (arbitrary_self_types) are not exported; \
+                     use `&self` / `&mut self` / `self`",
+                ));
+            }
+            if r.reference.is_none() {
+                Recv::Value
+            } else {
+                Recv::Borrow
+            }
+        }
+        _ => Recv::Static,
+    };
+
+    // Manifest parameters, in signature order.
+    let mut params: Vec<Param> = Vec::new();
+    let mut arg_names: Vec<Ident> = Vec::new();
+    for arg in &sig.inputs {
+        let FnArg::Typed(t) = arg else { continue };
+        let pname = match t.pat.as_ref() {
+            Pat::Ident(pi) => pi.ident.clone(),
+            _ => Ident::new(&format!("arg{}", params.len()), t.span()),
+        };
+        let mut kvs = Kvs::collect(&t.attrs, "merge")?;
+        let ty = match parse::take_param_typeref(&mut kvs, type_checks)? {
+            Some(s) => s,
+            None => parse::type_to_ref_string(&t.ty)?,
+        };
+        kvs.reject_remaining("merge", &["ty", "type"])?;
+        params.push(Param {
+            name: pname.to_string(),
+            ty,
+        });
+        arg_names.push(pname);
+    }
+
+    let return_ty = match &sig.output {
+        ReturnType::Default => "void".to_string(),
+        ReturnType::Type(_, ty) => parse::type_to_ref_string(ty)?,
+    };
+
+    // Method options.
+    let mut kvs = Kvs::collect(attrs, "merge")?;
+    let name = kvs
+        .take_str("name")?
+        .unwrap_or_else(|| sig.ident.to_string());
+    // `MethodAttributes`, ECMA bits: public, and the static bit from the
+    // signature. Implementing a class virtual or an interface method is
+    // always an override/implementation - the runtime's slot binding keys
+    // on exactly these bits - so a `trait impl` method gets virtual (plus
+    // final + newslot for interfaces, as C# compiles implicit interface
+    // implementations) without being asked.
+    let mut flags = 0x0006u32 | 0x0080 | if recv == Recv::Static { 0x10 } else { 0 };
+    match origin {
+        Origin::Plain => {}
+        Origin::Keyword => flags |= 0x40,
+        Origin::Trait { base: _, iface } => {
+            flags |= if iface { 0x40 | 0x20 | 0x100 } else { 0x40 };
+        }
+    }
+    // Bare flag words (`#[merge(virtual, final)]`) OR onto the defaults;
+    // `flags = ...` (literals or `virtual | 0x100`) replaces them whole.
+    for word in kvs.take_flag_words() {
+        match METHOD_FLAGS.iter().find(|(n, _)| word == *n) {
+            Some((_, bit)) => flags |= *bit as u32,
+            None => {
+                return Err(syn::Error::new(
+                    word.span(),
+                    format!(
+                        "unknown method flag `{word}`; expected one of {}",
+                        METHOD_FLAGS
+                            .iter()
+                            .map(|(n, _)| *n)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(n) = kvs.take_int_with_names("flags", METHOD_FLAGS)? {
+        flags = n as u32;
+    }
+    // Virtual dispatch needs an instance to dispatch on.
+    if flags & 0x10 != 0 && flags & 0x40 != 0 {
+        return Err(syn::Error::new(
+            fn_span,
+            "`virtual` and `static` are mutually exclusive: a static method has no \
+             instance to dispatch on",
+        ));
+    }
+    // The static bit must agree with the signature however it was set.
+    if (flags & 0x10 != 0) != (recv == Recv::Static) {
+        return Err(syn::Error::new(
+            fn_span,
+            format!(
+                "`static` and the method's receiver disagree: {} receiver",
+                if recv == Recv::Static {
+                    "a static method needs no"
+                } else {
+                    "an instance method has"
+                }
+            ),
+        ));
+    }
+    let iflags = kvs
+        .take_int("iflags")?
+        .unwrap_or(0)
+        .try_into()
+        .unwrap_or(0u32);
+    let overrides = match kvs.take_str_span("overrides")? {
+        // An explicit override always wins (e.g. a base method under a
+        // different name than the Rust fn).
+        Some((s, span)) => Some(parse::parse_override(&s).map_err(|e| syn::Error::new(span, e))?),
+        None => match origin {
+            Origin::Trait { base, .. } => Some(format!("{base}::{}", sig.ident)),
+            Origin::Plain | Origin::Keyword => None,
+        },
+    };
+    let symbol_attr = kvs.take_symbol("symbol")?;
+    kvs.reject_remaining("merge", METHOD_ALLOWED)?;
+    let symbol = match symbol_attr {
+        Some(Some(s)) => s,
+        // `symbol = false` makes no sense: exporting is the body.
+        Some(None) => {
+            return Err(syn::Error::new(
+                fn_span,
+                "exported methods always have a body; keep the method out of \
+                 the exported impl to declare it without one",
+            ));
+        }
+        None => symbol(decl_name, &name),
+    };
+
+    let method = Method {
+        name,
+        return_ty,
+        params,
+        flags: flags as i64,
+        iflags: iflags as i64,
+        symbol: Some(symbol.clone()),
+        overrides,
+        rust_ident: sig.ident.to_string(),
+    };
+    let shim = Shim {
+        symbol,
+        qualified,
+        struct_ident: struct_ident.clone(),
+        sig: sig.clone(),
+        arg_names,
+        recv,
+    };
+    Ok((method, shim))
+}
+
+/// The default export symbol for a method: deterministic from the declared
+/// type name and the manifest method name, so the macro-generated shim and
+/// the build-script manifest always agree. Characters outside
+/// `[A-Za-z0-9_]` become `_` (symbols must be link-safe; C# names allow
+/// more).
+pub fn symbol(type_name: &str, method_name: &str) -> String {
+    let sanitize = |s: &str| {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    };
+    format!("__merge_{}_{}", sanitize(type_name), sanitize(method_name))
+}
+
+impl Shim {
+    /// The generated `#[unsafe(no_mangle)] extern "C"` entry point. The
+    /// signature mirrors the Rust method, so every parameter type must be
+    /// ABI-transparent; `#[repr(transparent)]` pointer newtypes (`Gc<T>`,
+    /// `NonNull<T>`) are, and generated bindings' structs mirror their
+    /// managed layout. The attribute silences
+    /// `improper_ctypes_definitions` for anything else - the same trust
+    /// the cordl call-ins already place in codegen layout.
+    pub fn to_tokens(&self) -> proc_macro2::TokenStream {
+        let Self {
+            symbol,
+            qualified,
+            struct_ident,
+            sig,
+            arg_names,
+            recv,
+        } = self;
+        let ident = Ident::new(symbol, Span::call_site());
+        // The extern signature replaces the Rust receiver with the raw
+        // instance pointer; typed parameters are mirrored as written.
+        let inputs: Vec<proc_macro2::TokenStream> = sig
+            .inputs
+            .iter()
+            .filter(|a| !matches!(a, FnArg::Receiver(_)))
+            .map(|a| quote! { #a, })
+            .collect();
+        let output = &sig.output;
+        let (recv_decl, call_args) = match recv {
+            Recv::Static => (quote! {}, quote! { #( #arg_names ),* }),
+            Recv::Borrow => (
+                quote! { _this: *mut ::core::ffi::c_void, },
+                quote! {
+                    &mut *(_this.cast::<#struct_ident>()) #(, #arg_names)*
+                },
+            ),
+            Recv::Value => (
+                quote! { _this: *mut ::core::ffi::c_void, },
+                quote! {
+                    ::core::ptr::read(_this.cast::<#struct_ident>()) #(, #arg_names)*
+                },
+            ),
+        };
+        quote! {
+            #[doc(hidden)]
+            #[allow(
+                non_snake_case,
+                missing_abi,
+                unused_variables,
+                improper_ctypes_definitions,
+                clippy::missing_safety_doc
+            )]
+            #[unsafe(no_mangle)]
+            pub extern "C" fn #ident(#recv_decl #(#inputs)*) #output {
+                // SAFETY: Merge calls this through the manifest-declared
+                // symbol with the raw instance pointer (instance methods)
+                // and ABI-compatible arguments, exactly mirroring this
+                // signature - the contract of `merge_types.json` symbols.
+                unsafe { #qualified(#call_args) }
+            }
+        }
+    }
+}
+
+/// The emitted items plus the manifest-identity consts, binding-path
+/// checks, and export shims: what the `merge_type!` macro expands to.
+pub fn expand(def: &Def) -> proc_macro2::TokenStream {
+    let Def {
+        decl,
+        item,
+        impls,
+        shims,
+    } = def;
+    let ident = &item.ident;
+    let namespace = &decl.namespace;
+    let name = &decl.name;
+    let type_checks = &decl.type_checks;
+    let shim_toks: Vec<_> = shims.iter().map(Shim::to_tokens).collect();
+    // cordl-style parent chain (`cordl_parent!`): a declared type has the
+    // parent's fields as its memory prefix, so the view references the
+    // runtime hands out (raw instance pointers cast to `&Self`) also span
+    // the parent's view - `Deref` therefore gives every inherited method,
+    // and `AsRef`/`AsMut` the explicit upcast. Skipped when the parent is
+    // a bare manifest string (no Rust type to name).
+    let parent = decl.parent_path.as_ref().map(|p| {
+        quote! {
+            #[automatically_derived]
+            impl ::core::ops::Deref for #ident {
+                type Target = #p;
+                #[inline]
+                fn deref(&self) -> &#p {
+                    // The reference is a view over the GC object's field
+                    // region, which begins with the parent's fields.
+                    unsafe { &*::core::ptr::from_ref(self).cast::<#p>() }
+                }
+            }
+
+            #[automatically_derived]
+            impl ::core::ops::DerefMut for #ident {
+                #[inline]
+                fn deref_mut(&mut self) -> &mut #p {
+                    unsafe { &mut *::core::ptr::from_mut(self).cast::<#p>() }
+                }
+            }
+
+            #[automatically_derived]
+            impl ::core::convert::AsRef<#p> for #ident {
+                #[inline]
+                fn as_ref(&self) -> &#p {
+                    unsafe { &*::core::ptr::from_ref(self).cast::<#p>() }
+                }
+            }
+
+            #[automatically_derived]
+            impl ::core::convert::AsMut<#p> for #ident {
+                #[inline]
+                fn as_mut(&mut self) -> &mut #p {
+                    unsafe { &mut *::core::ptr::from_mut(self).cast::<#p>() }
+                }
+            }
+        }
+    });
+    quote! {
+        #item
+
+        #( #impls )*
+
+        #parent
+
+        // Manifest identity as inherent consts: readable from Rust (e.g. to
+        // build runtime `NewType` declarations through merge-rs-ffi), and
+        // the expansion references nothing outside core, so declaring a
+        // type pulls in no merge-rs crate at all.
+        #[automatically_derived]
+        impl #ident {
+            /// The manifest namespace this type was declared in.
+            pub const MERGE_NAMESPACE: &'static str = #namespace;
+            /// The manifest type name this type was declared with.
+            pub const MERGE_NAME: &'static str = #name;
+        }
+
+        // Every binding path the attributes referenced is existence-checked
+        // here: a typo, or a cordl namespace feature left off, is a compile
+        // error in the declaring crate - while the manifest emitter keeps
+        // working from source text alone, without the bindings present.
+        #[doc(hidden)]
+        #[allow(dead_code, unused)]
+        const _: () = {
+            fn __merge_typeref_check<__T: ?::core::marker::Sized>() {}
+            #(
+                let _ = __merge_typeref_check::<#type_checks>;
+            )*
+        };
+
+        #( #shim_toks )*
+    }
+}

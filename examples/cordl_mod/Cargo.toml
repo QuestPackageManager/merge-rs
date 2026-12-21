@@ -1,0 +1,27 @@
+[package]
+name = "cordl_mod"
+version = "0.1.0"
+edition = "2024"
+description = "Example Merge mod declaring an il2cpp type against real bs-cordl-rust bindings through merge-rs"
+license = "MIT"
+publish = false
+
+[dependencies]
+merge-rs-macros = { path = "../../macros" }
+bs_cordl = { git = "https://github.com/QuestPackageManager/bs-cordl-rust", default-features = false, features = [
+    "cordl_class_UnityEngine+MonoBehaviour",
+    "cordl_class_UnityEngine+Transform",
+    "cordl_class_System+IDisposable",
+    # The abstract parent whose real virtuals this example overrides.
+    "Zenject+Context",
+] }
+libil2cpp = { git = "https://github.com/QuestPackageManager/quest-hook-rs", default-features = false, features = [
+    "il2cpp_v39",
+] }
+
+[build-dependencies]
+mergegen = { path = "../.." }
+
+[lib]
+name = "cordl_mod"
+crate-type = ["cdylib", "lib"]
