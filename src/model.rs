@@ -51,10 +51,19 @@ pub struct Decl {
     /// native-only tail data.
     pub size_offset: i64,
     pub methods: Vec<Method>,
-    /// Rust paths the attributes referenced (`parent = crate::Ns::T`,
-    /// `interfaces = [...]`, field `type = ...`). The derive emits a hidden
-    /// type check for each; the manifest emitter ignores them.
-    pub type_checks: Vec<syn::ExprPath>,
+    /// Binding paths the attributes referenced (`parent = crate::Ns::T`,
+    /// `interfaces = [...]`, field `type = ...`). The macro existence-
+    /// checks each path and, under binding roots, asserts the translated
+    /// name against the type itself; the manifest emitter ignores these.
+    pub type_checks: Vec<TypeCheck>,
+}
+
+/// One recorded binding-path reference: the Rust path and the metadata
+/// name it translated to.
+#[derive(Clone, Debug)]
+pub struct TypeCheck {
+    pub path: syn::ExprPath,
+    pub ref_name: String,
 }
 
 /// A declared field.

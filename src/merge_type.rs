@@ -49,7 +49,7 @@ use syn::spanned::Spanned;
 use syn::{FnArg, ItemImpl, ItemStruct, Pat, ReturnType, Signature, Type};
 
 use crate::attrs::Kvs;
-use crate::model::{Decl, Method, Param};
+use crate::model::{Decl, Method, Param, TypeCheck};
 use crate::parse;
 
 /// Options of `#[merge(...)]` on an exported method.
@@ -485,6 +485,60 @@ fn parse_entry(toks: Vec<proc_macro2::TokenTree>) -> syn::Result<parse::InheritE
     })
 }
 
+/// Paths under a binding root name a generated binding type, so the
+/// derived metadata name must equal what the type itself reports: every
+/// corddlian type implements `libil2cpp::Type` with its true
+/// `NAMESPACE`/`CLASS_NAME`, and the comparison runs at compile time.
+/// The path table becomes a guess the compiler grades: a lossy mangling
+/// or plain mistranslation is an error here, not a metadata abort in
+/// game. Paths outside the binding roots (hand-written types, manifest
+/// strings) are name-less as far as this check goes and skip it.
+fn name_assert(tc: &TypeCheck) -> Option<proc_macro2::TokenStream> {
+    let first = tc.path.path.segments.first()?.ident.to_string();
+    if !parse::is_binding_root(&first) {
+        return None;
+    }
+    let path = &tc.path;
+    let span = path.span();
+    let (ns, name) = match tc.ref_name.rsplit_once('.') {
+        Some((ns, name)) => (ns, name),
+        None => ("", tc.ref_name.as_str()),
+    };
+    let ns = syn::LitStr::new(ns, span);
+    let name = syn::LitStr::new(name, span);
+    let msg = syn::LitStr::new(
+        &format!(
+            "merge_type!: derived `{}` but it does not match this type's              libil2cpp::Type NAMESPACE/CLASS_NAME",
+            tc.ref_name
+        ),
+        span,
+    );
+    Some(quote! {
+        const _: () = {
+            const fn __merge_streq(a: &str, b: &str) -> bool {
+                let (a, b) = (a.as_bytes(), b.as_bytes());
+                if a.len() != b.len() {
+                    return false;
+                }
+                let mut i = 0;
+                while i < a.len() {
+                    if a[i] != b[i] {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
+            }
+            const __MERGE_NS: &str = <#path as ::libil2cpp::Type>::NAMESPACE;
+            const __MERGE_NAME: &str = <#path as ::libil2cpp::Type>::CLASS_NAME;
+            const _: () = assert!(
+                __merge_streq(__MERGE_NS, #ns) && __merge_streq(__MERGE_NAME, #name),
+                #msg
+            );
+        };
+    })
+}
+
 /// What makes a method virtual in the runtime type's method table.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Origin<'a> {
@@ -635,7 +689,7 @@ fn export_methods(
     decl_name: &str,
     trait_base: Option<(&str, bool)>,
     marks: &[Mark],
-    type_checks: &mut Vec<syn::ExprPath>,
+    type_checks: &mut Vec<TypeCheck>,
 ) -> syn::Result<(Vec<Method>, Vec<Shim>)> {
     match &*item.self_ty {
         Type::Path(p)
@@ -713,7 +767,7 @@ fn exported_method(
     struct_ident: &Ident,
     qualified: syn::ExprPath,
     origin: Origin<'_>,
-    type_checks: &mut Vec<syn::ExprPath>,
+    type_checks: &mut Vec<TypeCheck>,
 ) -> syn::Result<(Method, Shim)> {
     let fn_span = sig.ident.span();
     if sig.unsafety.is_some() || sig.asyncness.is_some() || sig.variadic.is_some() {
@@ -988,7 +1042,18 @@ pub fn expand(def: &Def) -> proc_macro2::TokenStream {
     let ident = &item.ident;
     let namespace = &decl.namespace;
     let name = &decl.name;
-    let type_checks = &decl.type_checks;
+    let typeref_checks: Vec<_> = decl
+        .type_checks
+        .iter()
+        .map(|tc| {
+            let path = &tc.path;
+            let name_check = name_assert(tc);
+            quote! {
+                let _ = __merge_typeref_check::<#path>;
+                #name_check
+            }
+        })
+        .collect();
     let shim_toks: Vec<_> = shims.iter().map(Shim::to_tokens).collect();
     // cordl-style parent chain (`cordl_parent!`): a declared type has the
     // parent's fields as its memory prefix, so the view references the
@@ -1061,9 +1126,7 @@ pub fn expand(def: &Def) -> proc_macro2::TokenStream {
         #[allow(dead_code, unused)]
         const _: () = {
             fn __merge_typeref_check<__T: ?::core::marker::Sized>() {}
-            #(
-                let _ = __merge_typeref_check::<#type_checks>;
-            )*
+            #( #typeref_checks )*
         };
 
         #( #shim_toks )*

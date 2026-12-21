@@ -66,7 +66,7 @@ Ship `libmymod.so` and the manifests from `$(cargo env MERGE_MANIFEST_DIR)` in y
 
 ## Generated bindings (bs-cordl-rust)
 
-Paths work wherever strings do. merge-rs translates them by name convention only — it never links the bindings crate — but the macro still references every path, so typos are ordinary compile errors.
+Paths work wherever strings do. merge-rs translates them by name convention only — it never links the bindings crate — but the macro still *finds the type*: every path is referenced and, under a binding root, checked against the type's own `libil2cpp::Type::NAMESPACE`/`CLASS_NAME`. Typos and mistranslations are ordinary compile errors, not runtime metadata aborts.
 
 ```rust
 use libil2cpp::Gc;
@@ -102,7 +102,7 @@ Translation rules:
 
 | written | manifest |
 | --- | --- |
-| `bs_cordl::UnityEngine::Transform` | `UnityEngine.Transform` — root segments `bs_cordl`/`cordl`/`crate`/`__il`/`libil2cpp`/`Il2Cpp` strip; the rest spells the name |
+| `bs_cordl::UnityEngine::Transform` | `UnityEngine.Transform` — root segments `bs_cordl`/`cordl`/`crate`/`__il`/`libil2cpp`/`Il2Cpp` strip; the rest spells the name, and the type's `libil2cpp::Type` impl confirms it at compile time |
 | `Gc<T>` | `T` (a `Gc` is a managed pointer) |
 | `Il2CppString` / `Il2CppObject` / `Il2CppArray` | `System.String` / `System.Object` / `System.Array` |
 | `List_1<T>` | ``List`1`` (instantiations aren't referenceable) |

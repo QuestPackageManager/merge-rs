@@ -47,7 +47,7 @@ use syn::{
 };
 
 use crate::attrs::Kvs;
-use crate::model::{Decl, Field};
+use crate::model::{Decl, Field, TypeCheck};
 
 const TYPE_ALLOWED: &[&str] = &[
     "assembly",
@@ -88,6 +88,15 @@ const FIELD_ALLOWED: &[&str] = &["type", "ty", "name", "attributes"];
 /// `bs_cordl::Il2Cpp::Il2CppString` while their real names are bare;
 /// `libil2cpp` is the quest-hook-rs crate holding `Gc<T>` and the
 /// primitives the bindings re-export as `__il`.
+///
+/// Paths rooted here are also *graded by the compiler*: the macro asserts
+/// the translated name against `<Path as libil2cpp::Type>::NAMESPACE /
+/// CLASS_NAME`, so this table is a guess the bindings grade, not a rule
+/// the user must trust.
+pub(crate) fn is_binding_root(first: &str) -> bool {
+    BINDING_ROOTS.contains(&first) || first == "Gc"
+}
+
 const BINDING_ROOTS: &[&str] = &[
     "bs_cordl",
     "bs_cordl_rust",
@@ -152,8 +161,8 @@ pub fn decl_from(
     };
     // A path-form parent is kept as a path so the macro can emit the
     // cordl-style parent chain (`Deref` to the parent type).
-    let mut parent_path =
-        (type_checks.len() > checks_before_parent).then(|| type_checks.last().unwrap().clone());
+    let mut parent_path = (type_checks.len() > checks_before_parent)
+        .then(|| type_checks.last().unwrap().path.clone());
     let interfaces = match take_typeref_array(&mut kvs, "interfaces", &mut type_checks)? {
         Some(i) => Some(i),
         None => {
@@ -288,7 +297,7 @@ pub fn decl_from(
 fn field_from(
     f: &syn::Field,
     generated_name: Option<&str>,
-    type_checks: &mut Vec<ExprPath>,
+    type_checks: &mut Vec<TypeCheck>,
 ) -> syn::Result<Field> {
     let mut kvs = Kvs::collect(&f.attrs, "merge")?;
     // `ty` is an alias for `type` (kept for contexts that dislike keywords).
@@ -335,7 +344,7 @@ fn field_from(
 /// values for the macro's compile-time existence check.
 pub fn take_param_typeref(
     kvs: &mut Kvs,
-    checks: &mut Vec<ExprPath>,
+    checks: &mut Vec<TypeCheck>,
 ) -> syn::Result<Option<String>> {
     let ty = match take_typeref(kvs, "ty", checks)? {
         Some(s) => Some(s),
@@ -371,12 +380,15 @@ impl syn::parse::Parse for InheritEntry {
 
 /// A clause entry's metadata name, recording binding paths for the
 /// macro's compile-time existence check like the attribute forms do.
-pub fn entry_to_ref(entry: &InheritEntry, checks: &mut Vec<ExprPath>) -> syn::Result<String> {
+pub fn entry_to_ref(entry: &InheritEntry, checks: &mut Vec<TypeCheck>) -> syn::Result<String> {
     match entry {
         InheritEntry::Str(lit) => Ok(lit.value()),
         InheritEntry::Path(p) => {
             let s = path_to_ref_string(&p.path)?;
-            checks.push(p.clone());
+            checks.push(TypeCheck {
+                path: p.clone(),
+                ref_name: s.clone(),
+            });
             Ok(s)
         }
     }
@@ -387,11 +399,14 @@ pub fn entry_to_ref(entry: &InheritEntry, checks: &mut Vec<ExprPath>) -> syn::Re
 fn take_typeref(
     kvs: &mut Kvs,
     key: &str,
-    checks: &mut Vec<ExprPath>,
+    checks: &mut Vec<TypeCheck>,
 ) -> syn::Result<Option<String>> {
     let mut convert = |p: &ExprPath| -> syn::Result<String> {
         let s = path_to_ref_string(&p.path)?;
-        checks.push(p.clone());
+        checks.push(TypeCheck {
+            path: p.clone(),
+            ref_name: s.clone(),
+        });
         Ok(s)
     };
     kvs.take_typeref_with(key, &mut convert)
@@ -400,11 +415,14 @@ fn take_typeref(
 fn take_typeref_array(
     kvs: &mut Kvs,
     key: &str,
-    checks: &mut Vec<ExprPath>,
+    checks: &mut Vec<TypeCheck>,
 ) -> syn::Result<Option<Vec<String>>> {
     let mut convert = |p: &ExprPath| -> syn::Result<String> {
         let s = path_to_ref_string(&p.path)?;
-        checks.push(p.clone());
+        checks.push(TypeCheck {
+            path: p.clone(),
+            ref_name: s.clone(),
+        });
         Ok(s)
     };
     kvs.take_typeref_array_with(key, &mut convert)
