@@ -1,24 +1,20 @@
 # merge-rs
 
-Declare il2cpp types in Rust; get a JSON manifest named after your crate (e.g. `chroma.json`) that your mod ships. The [Merge](https://github.com/Fernthedev/Merge) qmod reads the manifest and materializes the types in game metadata. merge-rs is a Rust library only — it requires Merge to be installed alongside your rust consumer projects.
+Declare il2cpp types in Rust. `merge_type!` compiles them (and generates the `extern "C"` shims their methods call into); your `build.rs` emits a JSON manifest named after your crate (`chroma.json`). The [Merge](https://github.com/Fernthedev/Merge) qmod — required at runtime — reads the manifest and materializes the types.
 
 ```
-merge_type! { ... }                         build.rs: mergegen::emit_manifests("libmymod.so")
-   | compiles + type-checks,                | parses src/ with the SAME parser,
-   | emits extern "C" shims                 | so manifest and code cannot drift
-   v                                        v
-libmymod.so                                 chroma.json
-   |                                        |
-   +-------- ship both in your qmod --------+
+merge_type! { ... }                     build.rs: mergegen::emit_manifests("libmymod.so")
+   | compiles + type-checks,               | same parser, straight from source
+   | emits extern "C" shims                | so manifest and code cannot drift
+   v                                       v
+libmymod.so                               chroma.json
+   |                                       |
+   +-------- ship both in your qmod -------+
                        |
                        v
-              Merge qmod  <-- REQUIRED: install it (qpm2 dependency)
-              loads every manifest *.json in the mods dir
-              before il2cpp initializes
-                       |
-                       v
-              declared types materialized in game metadata;
-              calling their methods dlsym's the shims from libmymod.so
+          Merge qmod (REQUIRED): loads every manifest *.json
+          in the mods dir, builds the types into game metadata,
+          and dlsym's the method shims from libmymod.so
 ```
 
 ## Quick start
@@ -32,9 +28,8 @@ mergegen = "0.1"
 ```
 
 ```rust
-// build.rs
+// build.rs — the argument is the .so Merge dlsym's method symbols from
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Argument: the .so Merge dlsym's method `symbol`s from.
     mergegen::emit_manifests("libmymod.so")
 }
 ```
@@ -52,16 +47,12 @@ merge_type! {
     }
 
     export impl MyBehaviour {
-        // Exported via a generated `__merge_MyBehaviour_GetAmount` shim.
         pub fn GetAmount(&self) -> i32 { self.amount }
 
-        // `virtual new fn`: a NEW vtable slot - a fresh virtual this type
-        // owns and others override. To fill a base's existing slot instead,
-        // name it: `overrides = "Ns.Base::Method"` (in `trait impl` blocks
-        // that is implied from trait + method name).
+        // virtual + newslot: a fresh virtual this type owns
         virtual new fn Describe(&self) -> i32 { self.amount * 2 }
 
-        // No receiver => C# static.
+        // no receiver => C# static
         pub fn Create(amount: i32) -> bool { true }
     }
 }
@@ -71,23 +62,21 @@ impl MyBehaviour {
 }
 ```
 
-## With generated bindings (bs-cordl-rust)
+Ship `libmymod.so` and the manifests from `$(cargo env MERGE_MANIFEST_DIR)` in your qmod's `fileCopies`, and declare `merge` as a qmod dependency.
 
-Attribute values accept binding paths directly; merge-rs translates them by name convention and never links the bindings crate. Paths are still **compile-checked** in your crate, so typos are normal type errors.
+## Generated bindings (bs-cordl-rust)
+
+Paths work wherever strings do. merge-rs translates them by name convention only — it never links the bindings crate — but the macro still references every path, so typos are ordinary compile errors.
 
 ```rust
 use libil2cpp::Gc;
 
-// bs-cordl-rust generates no overridable traits, so `trait impl` targets
-// thin local traits; the trait's NAME links it to the parent/interface.
+// The bindings generate no overridable traits, so `trait impl` targets thin
+// local traits; the trait's NAME is what links it to the parent/interface.
 pub trait Context { fn InstallInstallers(&mut self); }
 pub trait IDisposable { fn Dispose(&self); }
 
 merge_type! {
-    // `Zenject::Context` is abstract with real virtuals. (`MonoBehaviour`
-    // `Start`/`Update` are NOT virtual: message receivers, export plainly.)
-    // The type derefs to its parent (cordl-style), so inherited methods
-    // like `get_Container()` resolve on `&self`.
     #[merge("MyMod", "MyMod")]
     pub class ModContext : bs_cordl::Zenject::Context, bs_cordl::System::IDisposable {
         transform: Gc<bs_cordl::UnityEngine::Transform>, // -> "UnityEngine.Transform"
@@ -96,45 +85,84 @@ merge_type! {
 
     export impl ModContext {
         pub fn IsReady(&self) -> bool { true }
-        pub fn Start(&mut self) {}
+        pub fn Start(&mut self) {} // a Unity message: export plainly (not virtual)
     }
 
     trait impl crate::traits::Context for ModContext {
-        fn InstallInstallers(&mut self) {} // override of Zenject.Context::InstallInstallers
+        fn InstallInstallers(&mut self) {} // overrides Zenject.Context::InstallInstallers
     }
 
     trait impl crate::traits::IDisposable for ModContext {
-        fn Dispose(&self) {} // required: every declared interface needs a block
+        fn Dispose(&self) {}
     }
 }
 ```
 
-Path translation rules:
+Translation rules:
 
-- roots stripped: `bs_cordl::`, `cordl::`, `crate::`, `__il::`, `libil2cpp::`, `Il2Cpp::` — the rest spells the metadata name;
-- `Gc<T>` names `T`; `Il2CppString`/`Il2CppObject`/`Il2CppArray` → `System.String`/`Object`/`Array`; generic bindings name the definition (`List_1<T>` → ``List`1``); `ByRef` is rejected with a hint;
-- a `trait impl` must target the declared parent or a declared interface (matched by the trait's last path segment); its methods get `overrides` automatically;
-- every declared interface **requires** a `trait impl` (no dangling interface slots).
+| written | manifest |
+| --- | --- |
+| `bs_cordl::UnityEngine::Transform` | `UnityEngine.Transform` — root segments `bs_cordl`/`cordl`/`crate`/`__il`/`libil2cpp`/`Il2Cpp` strip; the rest spells the name |
+| `Gc<T>` | `T` (a `Gc` is a managed pointer) |
+| `Il2CppString` / `Il2CppObject` / `Il2CppArray` | `System.String` / `System.Object` / `System.Array` |
+| `List_1<T>` | ``List`1`` (instantiations aren't referenceable) |
+| `ByRef<T>` | rejected — name the type explicitly |
+
+And two trait rules: a `trait impl` must target the declared parent or a declared interface (matched by the trait's last segment), and every declared interface **requires** one — an interface without its implementation would give the runtime dangling slots.
+
+The type derefs to its parent (cordl-style), so inherited methods like `get_Container()` resolve on `&self`.
 
 ## Macro reference
 
-One `merge_type!` block per type: the declaration, `export impl` blocks, `trait impl` blocks — nothing else (put helpers outside).
+One `merge_type!` block per type: the declaration, `export impl` blocks, `trait impl` blocks. Nothing else belongs inside.
 
-**Declaration.** `class Foo` = reference type, `struct Foo` = value type (unit struct = plain class). `: Parent, Iface, ...` names parent (first) and interfaces (rest) as paths or manifest strings; a path parent also gets cordl's `Deref`/`AsRef` chain. `#[merge(...)]` options: positional `("Assembly", "Namespace")`, `assembly`, `namespace`, `name`, `parent`/`inherits`, `interfaces`/`implements`, `attributes` (TypeAttributes: `sealed`, `attributes = sealed | 0x400000`, raw ints), `type_enum`, `value_type`, `size_offset`.
+### Declaration
 
-**Fields.** `#[merge(type = "...", name = "...", attributes = ...)]`; inferred from Rust types when omitted (`i32`→`int32`, `&T`→`T*`, arrays →`T[]`, `System::String`→`System.String`, ...).
+`class Foo` is a reference type; `struct Foo` a value type (a unit struct stays a plain class). `: Parent, Iface, ...` sets the parent (first entry) and interfaces (the rest), as paths or strings.
 
-**`export impl Ty`** — every method enters the manifest and gets a `#[unsafe(no_mangle)] extern "C"` shim (`__merge_<Type>_<method>`; override with `symbol`). `&self` reborrows the instance pointer, no receiver = static. Signature words `virtual fn` (fills a base vtable slot) / `new fn` (claims a fresh one) replace `#[merge(virtual)]` / `#[merge(newslot)]`. Per-method `#[merge(...)]`: `name`, flag words (`virtual`, `final`, `newslot`, `abstract`, visibility — ORed onto public|hidebysig|static-from-receiver), `flags = virtual | 0x100` (replaces defaults), `iflags`, `overrides = "Ns.Base::Method"` (auto-derived in `trait impl` from trait + method name; explicit always wins), per-parameter `#[merge(ty = "...")]`.
+`#[merge(...)]` on the declaration:
 
-**`trait impl Path::Trait for Ty`** — like `export impl`, but `overrides` is derived and a real `impl Trait for Ty` is emitted (so signatures are type-checked). Parent methods become `virtual`; interface implementations become `virtual | final | newslot`.
+| option | meaning |
+| --- | --- |
+| `("Assembly", "Namespace")` | positional shorthand for the two below |
+| `assembly` / `namespace` / `name` | image name (`<assembly>.dll`), namespace, type name (default the Rust ident) |
+| `parent` / `implements` | same job as the `:` clause (conflicts with it) |
+| `attributes` | TypeAttributes: words (`sealed`), `sealed \| 0x400000`, or raw ints |
+| `type_enum` / `value_type` | override the kind the keyword picked (rarely needed) |
+| `size_offset` | extra instance bytes for native-only tail data (rarely needed) |
 
-Numbers must be literal expressions (`0x6 | 0x80`) — the build script parses source without type info.
+### Fields
 
-Multi-assembly mods get `<crate>.<assembly>.json` per assembly; Merge loads them all. (Merge recognizes a manifest by its `schemaVersion` field, so the name is yours; the legacy `merge_types*.json` naming still loads.)
+Type is inferred from Rust (`i32`→`int32`, `&T`→`T*`, `[i32; 4]`→`int32[]`, `System::String`→`System.String`). Override with `#[merge(type = "...", name = "...", attributes = ...)]`.
+
+### Methods
+
+`export impl Ty` — every method enters the manifest and gets a `#[unsafe(no_mangle)] extern "C"` shim (symbol `__merge_<Type>_<method>`). `&self` / `&mut self` receive the instance; no receiver means a C# static.
+
+`trait impl Path::Trait for Ty` — same, except the trait must be the declared parent or interface, `overrides` is derived from trait + method name, and a real `impl Trait for Ty` is emitted so signatures type-check. Parent methods become `virtual`; interface implementations become `virtual | final | newslot`.
+
+Signature words: `virtual fn` fills a base vtable slot; `new fn` claims a fresh one (`overrides` targets the base explicitly).
+
+Per-method `#[merge(...)]`:
+
+| option | meaning |
+| --- | --- |
+| `name` | C# method name (default the Rust fn name) |
+| flag words | `virtual`, `final`, `newslot`, `abstract`, visibility... ORed onto the defaults (public \| hidebysig \| static-from-receiver) |
+| `flags` | replaces the defaults: `flags = virtual \| 0x100` or raw ints |
+| `overrides` | `"Ns.Base::Method"` — which base method this fills |
+| `symbol` | shim symbol (default `__merge_<Type>_<method>`) |
+| `iflags` | ImplAttributes |
+
+Per-parameter `#[merge(ty = "...")]` fixes one parameter's manifest type.
+
+Numbers are literal expressions (`0x6 | 0x80`) everywhere: the build script parses source, not type-checked AST.
+
+Multi-assembly mods emit `<crate>.<assembly>.json` per file. Merge treats any `schemaVersion`-carrying `*.json` in the mods dir as a manifest (legacy `merge_types*.json` also loads).
 
 ## Runtime API (optional, `merge-rs-ffi`)
 
-For what manifests can't express — referencing types other systems created (C++ custom types, other mods) and fully dynamic declarations. The crate owns its binding pipeline (qpm2 externs, bindgen of the package's `merge-capi.h`) in its own build script; enable the opt-in `ffi` feature:
+For what a manifest can't say: referencing types other systems created (C++ custom types, other mods) and fully dynamic declarations. Opt-in `ffi` feature; the crate owns its whole binding pipeline in its own build script.
 
 ```toml
 [dependencies]
@@ -147,10 +175,10 @@ ffi = ["dep:merge-rs-ffi"]
 ```rust
 use merge_rs_ffi::{ExistingType, NewType, create_assembly, create_image, create_types, initialize, types};
 
-unsafe { initialize() }; // from load/late_load, never setup
+unsafe { initialize() }; // load/late_load, never setup
 let custom = ExistingType::find("GlobalNamespace", "CppDefinedType").unwrap();
 let image = unsafe { create_image(create_assembly("MyMod"), "MyMod.dll") };
-let idx = unsafe {
+let _ = unsafe {
     create_types(image, &[NewType {
         namespace: "MyMod",
         name: "DerivedFromCpp",
@@ -163,19 +191,19 @@ let idx = unsafe {
 };
 ```
 
-Linking: the build script adds your restored `extern/libs` and links `-lmerge` (scotland2_rs pattern), so the cdylib's `DT_NEEDED libmerge.so` resolves against the instance scotland2 loads from your `merge` qmod dependency. merge-rs carries no qpm2 metadata, so point `MERGE_EXTERN_DIR` at your project's restored `extern/` (set it in `.cargo/config.toml` `[env]` so dependency build scripts see it).
+Needs your project's restored `extern/` (declare the `merge` qpm2 dependency; set `MERGE_EXTERN_DIR` in `.cargo/config.toml` `[env]` so dependency build scripts see it). The build links `-lmerge` against it, so your cdylib resolves against the `libmerge.so` scotland2 loads.
 
 ## Building this repo
 
 ```sh
-cargo test && cargo clippy          # host, pure Rust
-cargo ndk -t arm64-v8a build -p cordl_mod --release   # needs `merge` + `libil2cpp` restored by qpm2
+cargo test && cargo clippy                                   # host
+cargo ndk -t arm64-v8a build -p cordl_mod --release          # Android examples
 ```
 
-Layout: crate root = **mergegen** (parser + manifest emitter for your `build.rs`), `macros/` = **merge-rs-macros** (`merge_type!`), `ffi/` = **merge-rs-ffi** (runtime wrappers). Examples: `examples/test_mod` (plain manifest strings), `examples/cordl_mod` (real bs-cordl-rust; the workspace pins `nightly-2026-08-13`, bs-cordl's own pin, for libil2cpp).
+Crate root is **mergegen** (parser + manifest emitter for your `build.rs`), `macros/` is **merge-rs-macros** (`merge_type!`), `ffi/` is **merge-rs-ffi** (runtime wrappers). Examples: `test_mod` (manifest strings), `cordl_mod` (real bs-cordl-rust).
 
 ## Related
 
-- [Merge](https://github.com/Fernthedev/Merge/tree/dev/qpm2) — loads the manifests; schema in [`shared/merge-types.schema.json`](https://github.com/Fernthedev/Merge/blob/dev/qpm2/shared/merge-types.schema.json)
-- [bs-cordl-rust](https://github.com/QuestPackageManager/bs-cordl-rust) — the bindings whose paths the attributes accept
+- [Merge](https://github.com/Fernthedev/Merge/tree/dev/qpm2) — the loader; [manifest schema](https://github.com/Fernthedev/Merge/blob/dev/qpm2/shared/merge-types.schema.json)
+- [bs-cordl-rust](https://github.com/QuestPackageManager/bs-cordl-rust) — the bindings whose paths you can use
 - [quest-hook-rs](https://github.com/quest-dev/quest-hook-rs) — using the types at runtime
