@@ -71,10 +71,6 @@ impl MyBehaviour {
 }
 ```
 
-Build with `cargo ndk -t arm64-v8a build --release`, then ship `libmymod.so` plus the manifests from `$(cargo env MERGE_MANIFEST_DIR)` (each mod's are named after its crate, so they never collide in the shared Mods directory) in your qmod's `fileCopies`. The **Merge qmod is required** at runtime: declare it as a dependency of your qmod (qpm2 `"dependencies"`) so it installs and loads with your mod — without it the manifest is never read and your types never exist.
-
-Because the macro and the emitter share one parser, the manifest always matches the compiled code, and bad declarations fail both.
-
 ## With generated bindings (bs-cordl-rust)
 
 Attribute values accept binding paths directly; merge-rs translates them by name convention and never links the bindings crate. Paths are still **compile-checked** in your crate, so typos are normal type errors.
