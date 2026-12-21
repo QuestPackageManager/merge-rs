@@ -1,0 +1,32 @@
+{
+  "$schema": "https://raw.githubusercontent.com/QuestPackageManager/QPM.Package/refs/heads/main/qpm.schema.json",
+  "configVersion": "2.0.0",
+  "id": "merge_rs",
+  "version": "0.1.0",
+  "additionalData": {
+    "description": "Rust derive macros declaring il2cpp types at build time, exported as merge_types.json manifests for the Merge qmod",
+    "author": "Fernthedev",
+    "license": "MIT",
+    "url": "https://github.com/QuestPackageManager/merge-rs"
+  },
+  "workspace": {
+    "scripts": {
+      "build": [
+        "cargo build --release"
+      ],
+      "clean": [
+        "cargo clean"
+      ]
+    },
+    "ndk": "^30.0.16248370",
+    "toolchainOut": "toolchain.json"
+  },
+  "dependencies": {
+    "libil2cpp": {
+      "versionRange": "^39.0.1",
+      "qmod": "none"
+    }
+  },
+  "dependenciesDirectory": "extern",
+  "sharedDirectory": "shared"
+}

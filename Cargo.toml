@@ -1,0 +1,37 @@
+[package]
+name = "merge-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Rust derive macros that declare il2cpp types at build time and export merge_types.json manifests for the Merge qmod"
+license = "MIT"
+repository = "https://github.com/QuestPackageManager/merge-rs"
+
+[dependencies]
+merge-rs-macros = { path = "macros", version = "0.1.0" }
+linkme = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+merge-rs-build = { path = "build", version = "0.1.0" }
+
+[dev-dependencies]
+serde_json = "1"
+
+[features]
+default = []
+# Runtime access to the Merge C ABI (libmerge.so): runs qpm2 restore +
+# bindgen in this crate's build script and compiles `src/ffi.rs`. The
+# build-time manifest flow (derive macros -> merge_types.json) needs
+# neither; mods that generate the bindings in their own build.rs with
+# merge-rs-build do not need this feature either.
+ffi = ["link"]
+# Link libmerge.so when building for Android (implied by `ffi`).
+link = []
+
+[workspace]
+members = [".", "macros", "build", "examples/test_mod"]
+
+[lib]
+name = "merge_rs"
+crate-type = ["lib"]

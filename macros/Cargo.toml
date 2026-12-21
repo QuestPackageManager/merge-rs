@@ -1,0 +1,15 @@
+[package]
+name = "merge-rs-macros"
+version = "0.1.0"
+edition = "2024"
+description = "Procedural macros for merge-rs: build-time il2cpp type declarations for the Merge qmod"
+license = "MIT"
+repository = "https://github.com/QuestPackageManager/merge-rs"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

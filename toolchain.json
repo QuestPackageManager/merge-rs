@@ -1,0 +1,23 @@
+{
+  "$schema": "https://raw.githubusercontent.com/QuestPackageManager/QPM.CLI/refs/heads/main/qpm.toolchain.schema.json",
+  "compileOptions": {
+    "includePaths": [],
+    "systemIncludes": [
+      "extern/includes/libil2cpp/libil2cpp",
+      "extern/includes/libil2cpp/external/baselib/Include",
+      "extern/includes/libil2cpp/external/baselib/Platforms/Android/Include"
+    ],
+    "cppFlags": [],
+    "cFlags": []
+  },
+  "externDir": "extern",
+  "libsDir": "extern/libs",
+  "includeDir": "extern/includes",
+  "sharedDir": "shared",
+  "buildOut": "extern/build",
+  "packageId": "merge_rs",
+  "packageVersion": "0.1.0",
+  "linkedBinaries": {
+    "libil2cpp": []
+  }
+}

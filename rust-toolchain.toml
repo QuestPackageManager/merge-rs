@@ -1,0 +1,4 @@
+[toolchain]
+# Stable: this crate is pure Rust logic (no bindgen, no libil2cpp FFI codegen),
+# matching the SongCore rust/song_load_rs practice of keeping il2cpp out.
+channel = "stable"
