@@ -52,9 +52,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # rustup installs rust-toolchain.toml automatically; cargo-ndk adds
-      # the aarch64-linux-android target itself.
-
       # qpm2 on PATH (libil2cpp restores its own public manifest) and the
       # NDK; the workspace restore stays off (its `merge` package is
       # local-only until published). merge-rs is a library: nothing here
@@ -69,6 +66,11 @@ jobs:
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
+
+      # The pinned rust-toolchain.toml toolchain ships no Android target;
+      # rustup adds it (cargo-ndk does not).
+      - name: Add Android target
+        run: rustup target add aarch64-linux-android
 
       # The runtime crate without its (opt-in) `ffi` feature: must compile
       # everywhere before any extern/bindgen is available.
