@@ -206,8 +206,8 @@ Consequences:
   instances (`AddComponent`, Zenject `Bind<..>().AsSingle()`, `il2cpp_object_new`).
 - Value types (`struct` keyword) get `#[repr(C)]` and no prefix.
 - Every type implements `libil2cpp::Type` (reference types also
-  `AsRef`/`AsMut<Il2CppObject>`), so `Gc<T>`, `cast` and `#[inject(T)]`
-  work. `T::merge_class()` returns the class, or `None` before Merge made
+  `AsRef`/`AsMut<Il2CppObject>` and to each path-declared interface), so
+  `Gc<T>`, `cast`, `type_cast` and `#[inject(T)]` work. `T::merge_class()` returns the class, or `None` before Merge made
   it: use it to fail gracefully instead of the `Type` impl's panic. Do not
   write your own `unsafe_impl_reference_type!` for a merge type.
 

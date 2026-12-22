@@ -47,6 +47,9 @@ pub struct Decl {
     pub runtime_namespace: Option<syn::ExprPath>,
     /// Manifest type-refs.
     pub interfaces: Vec<String>,
+    /// The interfaces declared as Rust paths, for the upcasts to them
+    /// (`AsRef`/`AsMut`). String interfaces have no Rust type to name.
+    pub interface_paths: Vec<syn::ExprPath>,
     pub fields: Vec<Field>,
     /// TypeAttributes (wide: includes the layout bits above 0xFFFF).
     pub attributes: i64,

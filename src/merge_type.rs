@@ -644,7 +644,8 @@ fn apply_layout(item: &mut ItemStruct, decl: &crate::model::Decl) {
 /// libil2cpp's `Type` for the declared type, with `merge_class` as its class,
 /// so that `Gc<T>`, casts and calls with it as an argument work. A reference
 /// type also gets `AsRef`/`AsMut<Il2CppObject>`, and so `RefType`: every
-/// instance begins with the object header. Generic types are skipped (their
+/// instance begins with the object header. It gets the same upcasts to each
+/// interface declared as a path. Generic types are skipped (their
 /// C# generics cannot be named here).
 fn il2cpp_type(
     item: &ItemStruct,
@@ -700,9 +701,34 @@ fn il2cpp_type(
             }
         }
     });
+    // Upcasts to the declared interfaces, as cordl gives its own types:
+    // cordl declares an interface as the bare object header, which every
+    // instance begins with. So `NonNullGc::type_cast` reaches them.
+    let interfaces = decl.interface_paths.iter().map(|iface| {
+        quote! {
+            #[automatically_derived]
+            impl ::core::convert::AsRef<#iface> for #ident {
+                #[inline]
+                fn as_ref(&self) -> &#iface {
+                    // SAFETY: an interface view is the object header.
+                    unsafe { &*::core::ptr::from_ref(self).cast::<#iface>() }
+                }
+            }
+
+            #[automatically_derived]
+            impl ::core::convert::AsMut<#iface> for #ident {
+                #[inline]
+                fn as_mut(&mut self) -> &mut #iface {
+                    // SAFETY: as in `as_ref`.
+                    unsafe { &mut *::core::ptr::from_mut(self).cast::<#iface>() }
+                }
+            }
+        }
+    });
     Some(quote! {
         ::libil2cpp::unsafe_impl_reference_type!(in ::libil2cpp for #ident => #namespace.#name #getter);
         #object
+        #( #interfaces )*
     })
 }
 

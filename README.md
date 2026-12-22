@@ -114,7 +114,7 @@ And two trait rules: a `trait impl` must target the declared parent or a declare
 
 The struct gets the managed layout cordl uses: `#[repr(C)]` with the parent binding as a hidden first field (`__cordl_parent`; the object header when there is no parent), so `self.field` in an exported method reads the real il2cpp field. It derefs to that parent, so inherited methods like `get_Container()` resolve on `&self`. Value types get `#[repr(C)]` only; a string parent gets no prefix (its size is unknown to Rust), so prefer binding paths.
 
-Every declared type also implements `libil2cpp::Type`, so `Gc<T>`, `cast`, `type_cast` and passing it to C# methods work like for any cordl type; reference types get `AsRef`/`AsMut<Il2CppObject>` too. Its class comes from the inherent `merge_class()`, which looks the class up by namespace and name, caches it, and returns `None` while Merge has not created it (the `Type` impl panics then). The expansion therefore needs `libil2cpp` as a dependency of the declaring crate.
+Every declared type also implements `libil2cpp::Type`, so `Gc<T>`, `cast`, `type_cast` and passing it to C# methods work like for any cordl type; reference types get `AsRef`/`AsMut<Il2CppObject>` too, and the same to each interface declared as a path, so `NonNullGc::type_cast::<IEnumerator>()` upcasts without a runtime check. Its class comes from the inherent `merge_class()`, which looks the class up by namespace and name, caches it, and returns `None` while Merge has not created it (the `Type` impl panics then). The expansion therefore needs `libil2cpp` as a dependency of the declaring crate.
 
 ## Macro reference
 

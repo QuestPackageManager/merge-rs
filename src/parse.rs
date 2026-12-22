@@ -164,6 +164,7 @@ pub fn decl_from(
     // cordl-style parent chain (`Deref` to the parent type).
     let mut parent_path = (type_checks.len() > checks_before_parent)
         .then(|| type_checks.last().unwrap().path.clone());
+    let checks_before_interfaces = type_checks.len();
     let interfaces = match take_typeref_array(&mut kvs, "interfaces", &mut type_checks)? {
         Some(i) => Some(i),
         None => {
@@ -176,6 +177,9 @@ pub fn decl_from(
     // entry is the parent, the rest are interfaces.
     let mut interfaces_attr = interfaces;
     let mut interfaces = interfaces_attr.take().unwrap_or_default();
+    // Path-form interfaces, for the upcasts to them.
+    let mut interface_paths: Vec<ExprPath> =
+        type_checks[checks_before_interfaces..].iter().map(|c| c.path.clone()).collect();
     if !inherit.is_empty() {
         if parent.is_some() || interfaces_attr.is_some() {
             return Err(syn::Error::new_spanned(
@@ -193,6 +197,9 @@ pub fn decl_from(
         };
         for entry in entries {
             interfaces.push(entry_to_ref(entry, &mut type_checks)?);
+            if let InheritEntry::Path(p) = entry {
+                interface_paths.push(p.clone());
+            }
         }
     }
     // The declaration keyword picks the kind: `class Foo` is a reference
@@ -327,6 +334,7 @@ pub fn decl_from(
         parent_path,
         runtime_namespace,
         interfaces,
+        interface_paths,
         fields,
         attributes,
         type_enum,
