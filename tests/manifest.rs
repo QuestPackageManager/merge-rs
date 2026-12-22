@@ -848,3 +848,27 @@ merge_type! {
     let errs = errors("async", src);
     assert!(errs[0].contains("cannot be unsafe, async"), "{}", errs[0]);
 }
+
+#[test]
+fn access_words_replace_the_default_access() {
+    // Access is a 3-bit value, not flags: `private` ORed onto the default
+    // `public` (0x6) would give 0x7, an invalid access level.
+    let src = r#"
+merge_type! {
+    #[merge(namespace = "Ns")]
+    class C;
+
+    export impl C {
+        #[merge(private)]
+        fn Hidden(&self) {}
+        #[merge(family, overrides = "System.Object::Finalize")]
+        virtual fn Finalize(&mut self) {}
+    }
+}
+"#;
+    let (_dir, out) = emit("access-words", &[("lib.rs", src)], None);
+    let m = read(&out.join("merge_types.json"));
+    let methods = m["types"][0]["methods"].as_array().unwrap();
+    assert_eq!(methods[0]["flags"], 0x1 | 0x80);
+    assert_eq!(methods[1]["flags"], 0x4 | 0x40 | 0x80);
+}

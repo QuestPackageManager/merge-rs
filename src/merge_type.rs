@@ -558,6 +558,9 @@ enum Origin<'a> {
     },
 }
 
+/// MethodAttributes' member-access field: values, not independent bits.
+const METHOD_ACCESS_MASK: u32 = 0x7;
+
 /// `MethodAttributes` bits spellable by name as bare options or in
 /// `flags =` expressions (`#[merge(virtual, final)]`,
 /// `flags = virtual | 0x100`). Access bits are alternatives; the default
@@ -911,10 +914,15 @@ fn exported_method(
             flags |= if iface { 0x40 | 0x20 | 0x100 } else { 0x40 };
         }
     }
-    // Bare flag words (`#[merge(virtual, final)]`) OR onto the defaults;
-    // `flags = ...` (literals or `virtual | 0x100`) replaces them whole.
+    // Bare flag words (`#[merge(virtual, final)]`) OR onto the defaults,
+    // except access words, which are alternatives in the 0x7 mask and
+    // replace the default `public`; `flags = ...` (literals or
+    // `virtual | 0x100`) replaces everything.
     for word in kvs.take_flag_words() {
         match METHOD_FLAGS.iter().find(|(n, _)| word == *n) {
+            Some((_, bit)) if (*bit as u32) & !METHOD_ACCESS_MASK == 0 => {
+                flags = (flags & !METHOD_ACCESS_MASK) | *bit as u32;
+            }
             Some((_, bit)) => flags |= *bit as u32,
             None => {
                 return Err(syn::Error::new(
