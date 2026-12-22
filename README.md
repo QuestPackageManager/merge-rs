@@ -107,8 +107,10 @@ Translation rules:
 | `bs_cordl::UnityEngine::Transform` | `UnityEngine.Transform` — root segments `bs_cordl`/`cordl`/`crate`/`__il`/`libil2cpp`/`Il2Cpp` strip; the rest spells the name, and the type's `libil2cpp::Type` impl confirms it at compile time |
 | `Gc<T>` | `T` (a `Gc` is a managed pointer) |
 | `Il2CppString` / `Il2CppObject` / `Il2CppArray` | `System.String` / `System.Object` / `System.Array` |
-| `List_1<T>` | ``List`1`` (instantiations aren't referenceable) |
-| `ByRef<T>` | rejected — name the type explicitly |
+| `List_1<i32>` | ``List`1<int32>`` |
+| `ByRef<T>` / `ByRefMut<T>` | `T&` — parameters and return types only |
+
+Methods named `get_X` / `set_X` with a property accessor's signature also declare the property `X`, so C# reflection finds it.
 
 And two trait rules: a `trait impl` must target the declared parent or a declared interface (matched by the trait's last segment; cordl's contract traits, `<Type>_Methods`, are matched by the type they name), and every declared interface **requires** one — an interface without its implementation would give the runtime dangling slots.
 
@@ -131,18 +133,20 @@ One `merge_type!` block per type: the declaration, `export impl` blocks, `trait 
 | `("Assembly", "Namespace")` | positional shorthand for the two below |
 | `assembly` / `namespace` / `name` | image name (`<assembly>.dll`, default the crate name with `-` → `_`), namespace, type name (default the Rust ident) |
 | `parent` / `implements` | same job as the `:` clause (conflicts with it) |
-| `attributes` | TypeAttributes: words (`sealed`), `sealed \| 0x400000`, or raw ints |
+| `attributes` | TypeAttributes: words (`sealed`), `sealed \| unicode`, or raw ints. Default `public \| beforefieldinit`, plus `sequential_layout` for a `struct` |
 | `type_enum` / `value_type` | override the kind the keyword picked (rarely needed) |
 | `size_offset` | extra instance bytes on top of the `#[merge(native)]` tail (rarely needed) |
 | `runtime_namespace` | a function path (`crate::names::namespace`) that `merge_class()` calls for the namespace to look the class up in, when the manifest's namespace is rewritten after the build. The manifest keeps `namespace`. |
 
 ### Fields
 
-Type is inferred from Rust (`i32`→`int32`, `&T`→`T*`, `[i32; 4]`→`int32[]`, `System::String`→`System.String`). Override with `#[merge(type = "...", name = "...", attributes = ...)]`.
+Type is inferred from Rust (`i32`→`int32`, `&T`→`T*`, `[i32; 4]`→`int32[]`, `System::String`→`System.String`). Override with `#[merge(type = "...", name = "...", attributes = ...)]`. Fields are public by default; `attributes` takes FieldAttributes words (`private | initonly`) or raw ints.
 
 `#[merge(native)]` makes a Rust-only field (`Vec`, `HashMap`, enums, ...): it is not in the manifest. Native fields form a tail after the il2cpp fields. The macro exports its size as `__merge_<Type>__native_size`, the manifest names that symbol (`sizeOffsetSymbol`), and Merge grows the instance by it. Native fields must come last and need a `class` with a binding-path parent (or none). They start zeroed and are not scanned by the GC: use zero-valid types (`Option<Box<T>>`, integers) and keep `Gc<T>` in il2cpp fields.
 
-A type with native fields is dropped like any Rust value when the GC collects it. For cleanup of its own, write a plain `impl Drop for Ty` outside the block; it runs first, with the native fields still alive, then the parent and the fields are dropped (so the `Drop` of a `merge_type!` parent runs too). The macro generates the `Finalize` override that does this, and declaring one yourself is an error. `Drop` on a class without native fields is also an error, because nothing would run it. If a C# parent has a finalizer, call it from `drop`: the generated one does not. `drop` runs on il2cpp's finalizer thread, so do not touch Unity objects or other managed references in it. Examples: `examples/cordl_mod/src/native.rs`, `examples/test_mod/src/native.rs`.
+A class with native fields, or with an `impl Drop`, is dropped like any Rust value when the GC collects it. For cleanup of its own, write a plain `impl Drop for Ty` outside the block. It runs first, with the native fields still alive; then the native fields are dropped; then the parent's `Finalize` is called, so C# finalizers and the `Drop` of `merge_type!` parents both run. The macro generates the `Finalize` override that does this, and declaring one yourself on such a type is an error. On other classes a `Finalize` you override yourself also calls the parent's after its body.
+
+The build script finds `impl Drop` by reading the files under `src`, and gives the type (and types derived from it) a finalizer in the manifest. A `Drop` it cannot see, such as one written by another macro, is a compile error, never a silent leak. `drop` runs on il2cpp's finalizer thread, so do not touch Unity objects or other managed references in it. Examples: `examples/cordl_mod/src/native.rs`, `examples/test_mod/src/native.rs`.
 
 ### Methods
 
@@ -158,7 +162,7 @@ Per-method `#[merge(...)]`:
 | --- | --- |
 | `name` | C# method name (default the Rust fn name) |
 | flag words | `virtual`, `final`, `newslot`, `abstract`, visibility... ORed onto the defaults (public \| hidebysig \| static-from-receiver) |
-| `flags` | replaces the defaults: `flags = virtual \| 0x100` or raw ints |
+| `flags` | replaces the defaults: `flags = virtual \| newslot` or raw ints |
 | `overrides` | `"Ns.Base::Method"` — which base method this fills |
 | `symbol` | shim symbol (default `__merge_<Type>_<method>`) |
 | `iflags` | ImplAttributes |
@@ -168,6 +172,32 @@ Per-parameter `#[merge(ty = "...")]` fixes one parameter's manifest type.
 Numbers are literal expressions (`0x6 | 0x80`) everywhere: the build script parses source, not type-checked AST.
 
 Multi-assembly mods emit `<crate>.<assembly>.json` per file. Merge treats any `schemaVersion`-carrying `*.json` in the mods dir as a manifest (legacy `merge_types*.json` also loads).
+
+### C# attributes
+
+`#[attribute(Path(arguments, Name = value))]` puts a C# attribute on a type, field, method or parameter:
+
+```rust
+#[merge("MyMod", "MyMod")]
+#[attribute(bs_cordl::UnityEngine::RequireComponent(typeof(bs_cordl::UnityEngine::Rigidbody)))]
+class Mover : bs_cordl::UnityEngine::MonoBehaviour {
+    #[attribute(bs_cordl::Zenject::InjectAttribute(Id = "speed", Optional = true))]
+    speed: Gc<bs_cordl::MyGame::SpeedSettings>,
+}
+
+export impl Mover {
+    #[attribute(property: bs_cordl::Zenject::InjectAttribute)]
+    fn set_Target(&mut self, value: Gc<bs_cordl::UnityEngine::Transform>) {}
+}
+```
+
+- The type is a binding path, checked by the compiler, or a string. Write the class's full name: `InjectAttribute`, not `Inject`.
+- Values are literals, integer expressions, `null`, `typeof(Type)` and arrays of them.
+- Write enum members as numbers. For an `object` parameter, add the type: `1 as bs_cordl::Zenject::InjectSources`.
+- Give every constructor argument, optional ones too: C# fills those in at compile time.
+- `property:` on a `get_X` or `set_X` method puts the attribute on the property `X`.
+
+Merge picks the constructor when it loads the manifest, and aborts if none fits or a name does not exist.
 
 ## Runtime API (optional, `merge-rs-ffi`)
 
@@ -217,6 +247,6 @@ Crate root is **mergegen** (parser + manifest emitter for your `build.rs`), `mac
 
 ## Related
 
-- [Merge](https://github.com/Fernthedev/Merge/tree/dev/qpm2) — the loader; [manifest schema](https://github.com/Fernthedev/Merge/blob/dev/qpm2/shared/merge-types.schema.json)
+- [Merge](https://github.com/Fernthedev/Merge/tree/dev/json-types) — the loader; [manifest schema](https://github.com/Fernthedev/Merge/blob/dev/json-types/shared/merge-types.schema.json)
 - [bs-cordl-rust](https://github.com/QuestPackageManager/bs-cordl-rust) — the bindings whose paths you can use
 - [quest-hook-rs](https://github.com/quest-dev/quest-hook-rs) — using the types at runtime

@@ -6,6 +6,7 @@
 //! loader already applies (`typeEnum: "class"`, zero sizes, absent
 //! symbols) are omitted.
 
+use crate::tabledefs::METHOD_ATTRIBUTE_STATIC;
 use serde::Serialize;
 
 fn is_default_u16(v: &u16) -> bool {
@@ -51,7 +52,7 @@ pub struct Decl {
     /// (`AsRef`/`AsMut`). String interfaces have no Rust type to name.
     pub interface_paths: Vec<syn::ExprPath>,
     pub fields: Vec<Field>,
-    /// TypeAttributes (wide: includes the layout bits above 0xFFFF).
+    /// TypeAttributes (32 bits wide, unlike the others).
     pub attributes: i64,
     /// `class`, `valuetype`, `interface`, ... (see the manifest schema).
     pub type_enum: String,
@@ -64,7 +65,11 @@ pub struct Decl {
     pub size_offset_symbol: Option<String>,
     /// Rust names of the `#[merge(native)]` fields, in order.
     pub native_fields: Vec<String>,
+    /// `methods` includes a `Finalize` whose body the macro generates.
+    pub generated_finalizer: bool,
     pub methods: Vec<Method>,
+    /// `#[attribute(...)]`: the C# attributes on it.
+    pub custom_attributes: Vec<CustomAttribute>,
     /// Binding paths the attributes referenced (`parent = crate::Ns::T`,
     /// `interfaces = [...]`, field `type = ...`). The macro existence-
     /// checks each path and, under binding roots, asserts the translated
@@ -80,13 +85,28 @@ pub struct TypeCheck {
     pub ref_name: String,
 }
 
+/// A C# attribute on a declared type or member.
+#[derive(Clone, Debug, Serialize)]
+pub struct CustomAttribute {
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// Constructor arguments, in the manifest's form.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<serde_json::Value>,
+    /// Fields and properties to set.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub named: serde_json::Map<String, serde_json::Value>,
+}
+
 /// A declared field.
 #[derive(Clone, Debug)]
 pub struct Field {
     pub name: String,
     pub ty: String,
-    /// FieldAttributes; defaults to public (1).
+    /// FieldAttributes; defaults to public.
     pub attributes: i64,
+    /// `#[attribute(...)]`: the C# attributes on it.
+    pub custom_attributes: Vec<CustomAttribute>,
 }
 
 /// A declared method.
@@ -106,6 +126,11 @@ pub struct Method {
     pub overrides: Option<String>,
     /// The Rust identifier of the method (for diagnostics).
     pub rust_ident: String,
+    /// `#[attribute(...)]`: the C# attributes on it.
+    pub custom_attributes: Vec<CustomAttribute>,
+    /// `#[attribute(property: ...)]`: those on the property that the method is
+    /// an accessor of.
+    pub property_attributes: Vec<CustomAttribute>,
 }
 
 /// A declared method parameter.
@@ -113,6 +138,8 @@ pub struct Method {
 pub struct Param {
     pub name: String,
     pub ty: String,
+    /// `#[attribute(...)]`: the C# attributes on it.
+    pub custom_attributes: Vec<CustomAttribute>,
 }
 
 #[derive(Serialize)]
@@ -148,6 +175,22 @@ struct TypeEntry<'a> {
     fields: Vec<FieldEntry<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     methods: Vec<MethodEntry<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    properties: Vec<PropertyEntry<'a>>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    custom_attributes: &'a [CustomAttribute],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PropertyEntry<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    get: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    set: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    custom_attributes: Vec<&'a CustomAttribute>,
 }
 
 #[derive(Serialize)]
@@ -156,6 +199,8 @@ struct FieldEntry<'a> {
     name: &'a str,
     r#type: &'a str,
     attributes: u16,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    custom_attributes: &'a [CustomAttribute],
 }
 
 #[derive(Serialize)]
@@ -171,6 +216,8 @@ struct MethodEntry<'a> {
     symbol: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     overrides: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    custom_attributes: &'a [CustomAttribute],
 }
 
 #[derive(Serialize)]
@@ -179,6 +226,8 @@ struct ParamEntry<'a> {
     name: &'a str,
     r#type: &'a str,
     attributes: u16,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    custom_attributes: &'a [CustomAttribute],
 }
 
 /// Serialize one assembly's declarations as a `merge_types.json` manifest
@@ -212,10 +261,76 @@ fn type_entry(d: &Decl) -> TypeEntry<'_> {
                 name: &f.name,
                 r#type: &f.ty,
                 attributes: f.attributes as u16,
+                custom_attributes: &f.custom_attributes,
             })
             .collect(),
         methods: d.methods.iter().map(method_entry).collect(),
+        properties: properties(&d.methods),
+        custom_attributes: &d.custom_attributes,
     }
+}
+
+/// A method with `property:` attributes that is no accessor of a property.
+pub fn misplaced_property_attributes(methods: &[Method]) -> Option<&Method> {
+    let properties = properties(methods);
+    methods.iter().find(|m| {
+        !m.property_attributes.is_empty()
+            && !properties
+                .iter()
+                .any(|p| p.get == Some(&*m.name) || p.set == Some(&*m.name))
+    })
+}
+
+/// The properties that a type's accessors make up. As in C#, those are methods
+/// named `get_X` and `set_X`; without the property itself, reflection only
+/// sees the methods. Accessors of the same name that do not belong together
+/// (one is static, or the types differ) make the getter's property only.
+fn properties(methods: &[Method]) -> Vec<PropertyEntry<'_>> {
+    const STATIC: i64 = METHOD_ATTRIBUTE_STATIC as i64;
+    /// Name, type and staticness of the property.
+    fn getter(m: &Method) -> Option<(&str, &str, i64)> {
+        let name = m.name.strip_prefix("get_").filter(|n| !n.is_empty())?;
+        (m.params.is_empty() && m.return_ty != "void").then_some((
+            name,
+            &*m.return_ty,
+            m.flags & STATIC,
+        ))
+    }
+    fn setter(m: &Method) -> Option<(&str, &str, i64)> {
+        let name = m.name.strip_prefix("set_").filter(|n| !n.is_empty())?;
+        match &*m.params {
+            [value] if m.return_ty == "void" => Some((name, &*value.ty, m.flags & STATIC)),
+            _ => None,
+        }
+    }
+
+    let mut entries: Vec<PropertyEntry<'_>> = Vec::new();
+    for m in methods {
+        let Some(property) = getter(m) else { continue };
+        let set = methods.iter().find(|s| setter(s) == Some(property));
+        entries.push(PropertyEntry {
+            name: property.0,
+            get: Some(&m.name),
+            set: set.map(|s| &*s.name),
+            custom_attributes: std::iter::once(m)
+                .chain(set)
+                .flat_map(|accessor| &accessor.property_attributes)
+                .collect(),
+        });
+    }
+    for m in methods {
+        if let Some((name, ..)) = setter(m)
+            && !entries.iter().any(|e| e.name == name)
+        {
+            entries.push(PropertyEntry {
+                name,
+                get: None,
+                set: Some(&m.name),
+                custom_attributes: m.property_attributes.iter().collect(),
+            });
+        }
+    }
+    entries
 }
 
 fn method_entry(m: &Method) -> MethodEntry<'_> {
@@ -229,12 +344,14 @@ fn method_entry(m: &Method) -> MethodEntry<'_> {
                 name: &p.name,
                 r#type: &p.ty,
                 attributes: 0,
+                custom_attributes: &p.custom_attributes,
             })
             .collect(),
         flags: m.flags as u16,
         iflags: m.iflags as u16,
         symbol: m.symbol.as_deref(),
         overrides: m.overrides.as_deref(),
+        custom_attributes: &m.custom_attributes,
     }
 }
 

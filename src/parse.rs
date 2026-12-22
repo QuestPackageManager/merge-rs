@@ -26,12 +26,10 @@
 //!   differ in case from the metadata name. That is deliberate - merge-rs
 //!   never sees the metadata, and Merge's manifest loader retries metadata
 //!   lookups case-insensitively, so such references resolve;
-//! * generic bindings name the definition: `List_1<T>` ->
-//!   ``System.Collections.Generic.List`1`` (a manifest references generic
-//!   *definitions*, not instantiations - nothing else in it can express a
-//!   generic instance either);
-//! * `ByRef`/`ByRefMut` (`ref T`) have no manifest spelling and are
-//!   rejected with a hint to name the type explicitly.
+//! * generic bindings keep their type arguments: `List_1<i32>` ->
+//!   ``System.Collections.Generic.List`1<int32>``;
+//! * `ByRef`/`ByRefMut`/`ByRefReadOnly` (`ref T`) are `T&`, in parameters and
+//!   return types only: a class cannot have a `ref` field.
 //!
 //! `parent`, `interfaces`, field `type`, and method `return_type` /
 //! `param_types` all accept those paths as option values. The derive emits
@@ -40,6 +38,15 @@
 //! manifest emitter keeps working from source text alone, without the
 //! bindings present.
 
+use crate::tabledefs::{
+    FIELD_ATTRIBUTE_ASSEMBLY, FIELD_ATTRIBUTE_FAM_AND_ASSEM, FIELD_ATTRIBUTE_FAM_OR_ASSEM,
+    FIELD_ATTRIBUTE_FAMILY, FIELD_ATTRIBUTE_INIT_ONLY, FIELD_ATTRIBUTE_NOT_SERIALIZED,
+    FIELD_ATTRIBUTE_PRIVATE, FIELD_ATTRIBUTE_PUBLIC, TYPE_ATTRIBUTE_ABSTRACT,
+    TYPE_ATTRIBUTE_ANSI_CLASS, TYPE_ATTRIBUTE_AUTO_LAYOUT, TYPE_ATTRIBUTE_BEFORE_FIELD_INIT,
+    TYPE_ATTRIBUTE_EXPLICIT_LAYOUT, TYPE_ATTRIBUTE_IMPORT, TYPE_ATTRIBUTE_INTERFACE,
+    TYPE_ATTRIBUTE_PUBLIC, TYPE_ATTRIBUTE_SEALED, TYPE_ATTRIBUTE_SEQUENTIAL_LAYOUT,
+    TYPE_ATTRIBUTE_SERIALIZABLE, TYPE_ATTRIBUTE_SPECIAL_NAME, TYPE_ATTRIBUTE_UNICODE_CLASS,
+};
 use syn::spanned::Spanned;
 use syn::{
     Data, DataStruct, ExprPath, Fields, GenericArgument, Ident, Path, PathArguments, PathSegment,
@@ -47,6 +54,7 @@ use syn::{
 };
 
 use crate::attrs::Kvs;
+use crate::custom_attributes;
 use crate::model::{Decl, Field, TypeCheck};
 
 const TYPE_ALLOWED: &[&str] = &[
@@ -67,19 +75,32 @@ const TYPE_ALLOWED: &[&str] = &[
 /// `|` expressions. Layout and string-format entries name alternatives
 /// (`sequential_layout` vs `explicit_layout`, `ansi` vs `unicode`); the
 /// declaration keyword already picks the layout default.
-const TYPE_FLAGS: &[(&str, i64)] = &[
-    ("interface", 0x20),
-    ("abstract", 0x80),
-    ("sealed", 0x100),
-    ("specialname", 0x400),
-    ("serializable", 0x1000),
-    ("import", 0x10000),
-    ("ansi", 0),
-    ("unicode", 0x40_0000),
-    ("auto_layout", 0),
-    ("sequential_layout", 0x80_0000),
-    ("explicit_layout", 0x100_0000),
-    ("beforefieldinit", 0x10_0000),
+const TYPE_FLAGS: &[(&str, u32)] = &[
+    ("public", TYPE_ATTRIBUTE_PUBLIC),
+    ("interface", TYPE_ATTRIBUTE_INTERFACE),
+    ("abstract", TYPE_ATTRIBUTE_ABSTRACT),
+    ("sealed", TYPE_ATTRIBUTE_SEALED),
+    ("specialname", TYPE_ATTRIBUTE_SPECIAL_NAME),
+    ("serializable", TYPE_ATTRIBUTE_SERIALIZABLE),
+    ("import", TYPE_ATTRIBUTE_IMPORT),
+    ("ansi", TYPE_ATTRIBUTE_ANSI_CLASS),
+    ("unicode", TYPE_ATTRIBUTE_UNICODE_CLASS),
+    ("auto_layout", TYPE_ATTRIBUTE_AUTO_LAYOUT),
+    ("sequential_layout", TYPE_ATTRIBUTE_SEQUENTIAL_LAYOUT),
+    ("explicit_layout", TYPE_ATTRIBUTE_EXPLICIT_LAYOUT),
+    ("beforefieldinit", TYPE_ATTRIBUTE_BEFORE_FIELD_INIT),
+];
+
+/// `FieldAttributes` spellable in a field's `attributes =`.
+const FIELD_FLAGS: &[(&str, u32)] = &[
+    ("public", FIELD_ATTRIBUTE_PUBLIC),
+    ("private", FIELD_ATTRIBUTE_PRIVATE),
+    ("family", FIELD_ATTRIBUTE_FAMILY),
+    ("assembly", FIELD_ATTRIBUTE_ASSEMBLY),
+    ("famorassem", FIELD_ATTRIBUTE_FAM_OR_ASSEM),
+    ("famandassem", FIELD_ATTRIBUTE_FAM_AND_ASSEM),
+    ("initonly", FIELD_ATTRIBUTE_INIT_ONLY),
+    ("notserialized", FIELD_ATTRIBUTE_NOT_SERIALIZED),
 ];
 
 const FIELD_ALLOWED: &[&str] = &["type", "ty", "name", "attributes"];
@@ -221,20 +242,20 @@ pub fn decl_from(
         .take_str("type_enum")?
         .unwrap_or_else(|| if is_valuetype { "valuetype" } else { "class" }.to_string());
     let value_type = kvs.take_bool("value_type")?.unwrap_or(is_valuetype);
-    // TypeAttributes default: Public | AutoClass | BeforeFieldInit, plus
+    // TypeAttributes default: Public | BeforeFieldInit, plus
     // the layout matching the kind (value types get sequential packing
     // like C# structs) and the interface bits when declared as one.
-    let mut default_attributes = 0x0010_0021u32;
+    let mut default_attributes = TYPE_ATTRIBUTE_PUBLIC | TYPE_ATTRIBUTE_BEFORE_FIELD_INIT;
     if type_enum == "interface" {
-        default_attributes |= 0x80 | 0x20;
+        default_attributes |= TYPE_ATTRIBUTE_INTERFACE | TYPE_ATTRIBUTE_ABSTRACT;
     } else if value_type {
-        default_attributes |= 0x80_0000;
+        default_attributes |= TYPE_ATTRIBUTE_SEQUENTIAL_LAYOUT;
     }
     // Bare words (`sealed, serializable`) OR onto that default; an
     // explicit `attributes =` (literal or named expression) replaces it.
     for word in kvs.take_flag_words() {
         match TYPE_FLAGS.iter().find(|(n, _)| word == *n) {
-            Some((_, bit)) => default_attributes |= *bit as u32,
+            Some((_, bit)) => default_attributes |= *bit,
             None => {
                 return Err(syn::Error::new(
                     word.span(),
@@ -252,7 +273,7 @@ pub fn decl_from(
     }
     let attributes = kvs
         .take_int_with_names("attributes", TYPE_FLAGS)?
-        .unwrap_or(default_attributes as i64);
+        .unwrap_or(i64::from(default_attributes));
     let size_offset = kvs.take_int("size_offset")?.unwrap_or(0);
     let runtime_namespace = kvs.take_path("runtime_namespace")?;
     kvs.reject_remaining("merge", TYPE_ALLOWED)?;
@@ -327,6 +348,8 @@ pub fn decl_from(
         Some(crate::merge_type::symbol(&name, "_native_size"))
     };
 
+    let custom_attributes = custom_attributes::collect(attrs, &mut type_checks)?;
+
     Ok(Decl {
         rust_ident: ident.to_string(),
         assembly,
@@ -344,7 +367,9 @@ pub fn decl_from(
         size_offset,
         size_offset_symbol,
         native_fields,
+        generated_finalizer: false,
         methods: Vec::new(),
+        custom_attributes,
         type_checks,
     })
 }
@@ -366,6 +391,12 @@ fn is_native(f: &syn::Field) -> syn::Result<bool> {
     }
     if native {
         kvs.reject_remaining("merge", &[])?;
+        if let Some(attr) = f.attrs.iter().find(|a| a.path().is_ident("attribute")) {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "a native field does not exist in C#, so it cannot have an attribute",
+            ));
+        }
     }
     Ok(native)
 }
@@ -391,7 +422,9 @@ fn field_from(
         (None, None) => None,
     };
     // FieldAttributes default: public.
-    let attributes = kvs.take_int("attributes")?.unwrap_or(1);
+    let attributes = kvs
+        .take_int_with_names("attributes", FIELD_FLAGS)?
+        .unwrap_or(i64::from(FIELD_ATTRIBUTE_PUBLIC));
     let name = match (kvs.take_str("name")?, f.ident.as_ref(), generated_name) {
         (Some(s), _, _) => s,
         (None, Some(ident), _) => ident.to_string(),
@@ -407,11 +440,18 @@ fn field_from(
         (Some(s), _) => s,
         (None, ty) => type_to_ref_string(ty)?,
     };
+    if ty.ends_with('&') {
+        return Err(syn::Error::new(
+            f.span(),
+            format!("a field cannot be a managed `ref` (`{ty}`); store the value or a pointer"),
+        ));
+    }
     kvs.reject_remaining("merge", FIELD_ALLOWED)?;
     Ok(Field {
         name,
         ty,
         attributes,
+        custom_attributes: custom_attributes::collect(&f.attrs, type_checks)?,
     })
 }
 
@@ -584,20 +624,15 @@ fn segments_to_ref(segs: &[&PathSegment]) -> syn::Result<String> {
         match last.ident.to_string().as_str() {
             // Gc<T> is a managed pointer: the manifest names T itself.
             "Gc" => return type_to_ref_string(arg),
-            n @ ("ByRef" | "ByRefMut" | "ByRefOrVoid" | "ByRefReadOnly") => {
-                return Err(syn::Error::new_spanned(
-                    &**last,
-                    format!(
-                        "`{n}` (a managed `ref`) has no manifest spelling; use the \
-                         pointed-to type, or an explicit `\"T*\"` string"
-                    ),
-                ));
+            // A managed `ref`.
+            "ByRef" | "ByRefMut" | "ByRefReadOnly" => {
+                return Ok(format!("{}&", type_to_ref_string(arg)?));
             }
             _ => {}
         }
     }
 
-    // Generic bindings name the definition: `Ns.List_1<T>` -> `Ns.List`1`.
+    // Generic bindings: `Ns.List_1<i32>` -> `Ns.List`1<int32>`.
     if let Some(arity) = generic_binding_arity(&last.ident)
         && let PathArguments::AngleBracketed(ab) = &last.arguments
         && ab.args.len() == arity
@@ -613,7 +648,15 @@ fn segments_to_ref(segs: &[&PathSegment]) -> syn::Result<String> {
             joined.push('`');
             joined.push(char::from_digit(arity as u32, 10).expect("arity 1..=9"));
         }
-        return Ok(joined);
+        let arguments = ab
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                GenericArgument::Type(t) => Some(type_to_ref_string(t)),
+                _ => None,
+            })
+            .collect::<syn::Result<Vec<_>>>()?;
+        return Ok(format!("{joined}<{}>", arguments.join(",")));
     }
 
     for s in segs {
@@ -636,6 +679,16 @@ fn segments_to_ref(segs: &[&PathSegment]) -> syn::Result<String> {
             None => joined,
         },
     })
+}
+
+/// The generic definition that a reference with type arguments is made from:
+/// ``Ns.List`1`` for ``Ns.List`1<int32>``. Other references are returned as
+/// they are. Compiler-generated names also contain `<`, but before the arity.
+pub fn definition_ref(reference: &str) -> &str {
+    reference
+        .find('`')
+        .and_then(|arity| Some(arity + reference[arity..].find('<')?))
+        .map_or(reference, |end| &reference[..end])
 }
 
 /// The single `Type` argument of a last segment like `Gc<T>`, when every

@@ -12,6 +12,7 @@ bs_cordl = { git = "https://github.com/QuestPackageManager/bs-cordl-rust", defau
     "cordl_class_UnityEngine+MonoBehaviour",
     "cordl_class_UnityEngine+Transform",
     "cordl_class_System+IDisposable",
+    "cordl_class_Zenject+InjectAttribute",
     # The abstract parent whose real virtuals this example overrides.
     "Zenject+Context",
 ] }

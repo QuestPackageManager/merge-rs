@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use crate::merge_type::Def;
 use crate::model::{self, Decl};
 
+/// The variable [`crate::emit_manifests`] passes [`EmitOut::finalized`] to
+/// the `merge_type!` macro in, comma-separated.
+pub const FINALIZED_ENV: &str = "MERGE_FINALIZED";
+
 /// Every `.rs` file under `dir`, recursively, sorted by path (so manifest
 /// order is stable across machines and rebuilds). Also used by build scripts
 /// to register `rerun-if-changed` for exactly the scanned files.
@@ -44,7 +48,7 @@ pub fn scan_source_tree(package_dir: &Path) -> Result<(Vec<Decl>, Vec<String>), 
     }
     files.sort();
 
-    let mut decls: Vec<Decl> = Vec::new();
+    let mut found = Found::default();
     let mut errors: Vec<String> = Vec::new();
 
     for file in &files {
@@ -54,12 +58,15 @@ pub fn scan_source_tree(package_dir: &Path) -> Result<(Vec<Decl>, Vec<String>), 
         let Ok(parsed) = syn::parse_file(&text) else {
             continue; // Not valid Rust (or generated code): never a manifest source.
         };
-        scan_items(&parsed.items, &display(file), &mut decls, &mut errors);
+        scan_items(&parsed.items, &display(file), &mut found, &mut errors);
     }
+
+    finalize_dropped(&mut found, &mut errors);
 
     if !errors.is_empty() {
         return Err(errors);
     }
+    let decls: Vec<Decl> = found.defs.into_iter().map(|(_, def)| def.decl).collect();
 
     // Duplicate Rust names in one package would make the manifest identity
     // ambiguous; the first declaration wins and says so.
@@ -86,22 +93,79 @@ fn is_merge_type(path: &syn::Path) -> bool {
         .is_some_and(|s| s.ident == "merge_type" && s.arguments.is_empty())
 }
 
-fn scan_items(items: &[syn::Item], file: &str, decls: &mut Vec<Decl>, errors: &mut Vec<String>) {
+/// What a scan collects.
+#[derive(Default)]
+struct Found {
+    /// Each declaration with the file it is in.
+    defs: Vec<(String, Def)>,
+    /// The type names of all `impl Drop for ..` items, declared types or not.
+    dropped: Vec<String>,
+}
+
+/// The type name of an `impl Drop for Type`.
+fn drop_impl(item: &syn::ItemImpl) -> Option<String> {
+    let (_, path, _) = item.trait_.as_ref()?;
+    let syn::Type::Path(ty) = item.self_ty.as_ref() else {
+        return None;
+    };
+    let ident = &ty.path.segments.last()?.ident;
+    (path.segments.last()?.ident == "Drop").then(|| ident.to_string())
+}
+
+/// Give a `Finalize` to every declared type that implements `Drop`, and to
+/// the types derived from one (il2cpp decides per class whether to finalize
+/// its instances; the derived `Finalize` calls the parent's). Impls are
+/// matched by type name alone: on a coincidence the extra finalizer drops
+/// nothing, and the macro turns a missed one into a compile error.
+fn finalize_dropped(found: &mut Found, errors: &mut Vec<String>) {
+    let full_name = |d: &Decl| match d.namespace.as_str() {
+        "" => d.name.clone(),
+        ns => format!("{ns}.{}", d.name),
+    };
+    let mut done = vec![false; found.defs.len()];
+    let mut finalized: Vec<String> = Vec::new();
+    loop {
+        let before = finalized.len();
+        for ((file, def), done) in found.defs.iter_mut().zip(&mut done) {
+            let native = !def.decl.native_fields.is_empty();
+            let derived = def
+                .decl
+                .parent
+                .as_ref()
+                .is_some_and(|p| finalized.contains(p));
+            if *done || !(native || derived || found.dropped.contains(&def.decl.rust_ident)) {
+                continue;
+            }
+            *done = true;
+            finalized.push(full_name(&def.decl));
+            // Native fields already brought their finalizer.
+            if !native && let Err(e) = def.finalize() {
+                errors.push(at(file, &e));
+            }
+        }
+        if finalized.len() == before {
+            return;
+        }
+    }
+}
+
+fn scan_items(items: &[syn::Item], file: &str, found: &mut Found, errors: &mut Vec<String>) {
     use syn::Item;
     for item in items {
         match item {
             Item::Macro(m) if is_merge_type(&m.mac.path) => {
                 // The exact parser the proc macro expands from.
                 match syn::parse2::<Def>(m.mac.tokens.clone()) {
-                    Ok(def) => decls.push(def.decl),
+                    Ok(def) => found.defs.push((file.to_string(), def)),
                     Err(e) => errors.push(at(file, &e)),
                 }
             }
             Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content {
-                    scan_items(inner, file, decls, errors);
+                    scan_items(inner, file, found, errors);
                 }
             }
+            Item::Impl(i) => found.dropped.extend(drop_impl(i)),
             _ => {}
         }
     }
@@ -125,6 +189,9 @@ pub struct EmitOut {
     pub files: Vec<PathBuf>,
     /// Total types written across all manifests.
     pub type_count: usize,
+    /// Rust names of the types with a generated `Finalize`; the macro needs
+    /// them to export its body.
+    pub finalized: Vec<String>,
     /// Non-fatal problems (orphan methods, duplicate names, no sources).
     pub warnings: Vec<String>,
 }
@@ -157,6 +224,7 @@ pub fn emit(
         return Ok(EmitOut {
             files,
             type_count: 0,
+            finalized: Vec::new(),
             warnings,
         });
     }
@@ -200,6 +268,11 @@ pub fn emit(
     Ok(EmitOut {
         files,
         type_count: decls.len(),
+        finalized: decls
+            .iter()
+            .filter(|d| d.generated_finalizer)
+            .map(|d| d.rust_ident.clone())
+            .collect(),
         warnings,
     })
 }

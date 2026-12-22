@@ -69,6 +69,10 @@ pub mod context {
             pub transform: Gc<bs_cordl::UnityEngine::Transform>,
             /// `libil2cpp::Il2CppString` -> `System.String`.
             pub label: Gc<libil2cpp::Il2CppString>,
+            /// C#'s `[Inject(Id = "settings", Optional = true)]`: Zenject
+            /// fills the field in, or leaves it null.
+            #[attribute(bs_cordl::Zenject::InjectAttribute(Id = "settings", Optional = true))]
+            pub settings: Gc<bs_cordl::UnityEngine::Transform>,
         }
 
         export impl ModContext {

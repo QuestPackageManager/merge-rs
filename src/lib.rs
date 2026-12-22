@@ -14,7 +14,7 @@
 //! ```
 //!
 //! The manifest format is defined by the Merge fork:
-//! <https://github.com/Fernthedev/Merge/blob/dev/qpm2/shared/merge-types.schema.json>
+//! <https://github.com/Fernthedev/Merge/blob/dev/json-types/shared/merge-types.schema.json>
 //!
 //! Runtime C ABI access (referencing types other systems created, dynamic
 //! declarations) lives in the separate
@@ -27,10 +27,12 @@ use std::{
 };
 
 pub mod attrs;
+pub mod custom_attributes;
 pub mod merge_type;
 pub mod model;
 pub mod parse;
 pub mod scan;
+pub mod tabledefs;
 
 /// Write the package's manifests (`<crate>.json`, see [`scan::emit`]),
 /// straight from source:
@@ -82,6 +84,11 @@ pub fn emit_manifests_at(
     for warning in &out.warnings {
         println!("cargo:warning=mergegen: {warning}");
     }
+    println!(
+        "cargo:rustc-env={}={}",
+        scan::FINALIZED_ENV,
+        out.finalized.join(",")
+    );
     println!("cargo:rustc-env=MERGE_MANIFEST_DIR={}", out_dir.display());
     for (i, file) in out.files.iter().enumerate() {
         println!("cargo:rustc-env=MERGE_MANIFEST_{i}={}", file.display());

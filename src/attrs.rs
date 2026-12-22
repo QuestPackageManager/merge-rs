@@ -381,7 +381,7 @@ impl Kvs {
     pub fn take_int_with_names(
         &mut self,
         key: &str,
-        names: &[(&str, i64)],
+        names: &[(&str, u32)],
     ) -> syn::Result<Option<i64>> {
         let Some(kv) = self.take(key)? else {
             return Ok(None);
@@ -401,7 +401,7 @@ impl Kvs {
                         Some(name) => names
                             .iter()
                             .find(|(n, _)| name == *n)
-                            .map(|(_, b)| *b)
+                            .map(|(_, b)| i64::from(*b))
                             .ok_or_else(|| {
                                 syn::Error::new(
                                     name.span(),
@@ -491,7 +491,7 @@ pub fn eval_int_expr(expr: &Expr) -> syn::Result<i64> {
 /// [`eval_int_expr`] extended with a name table: single-segment paths in
 /// `names` evaluate to their bits, so `virtual | final` is evaluable from
 /// tokens alone.
-pub fn eval_int_expr_with(expr: &Expr, names: &[(&str, i64)]) -> syn::Result<i64> {
+pub fn eval_int_expr_with(expr: &Expr, names: &[(&str, u32)]) -> syn::Result<i64> {
     Ok(match expr {
         Expr::Lit(ExprLit {
             lit: Lit::Int(i), ..
@@ -510,7 +510,7 @@ pub fn eval_int_expr_with(expr: &Expr, names: &[(&str, i64)]) -> syn::Result<i64
                     ),
                 )
             })?;
-            *bit
+            i64::from(*bit)
         }
         Expr::Paren(e) => eval_int_expr_with(&e.expr, names)?,
         Expr::Group(e) => eval_int_expr_with(&e.expr, names)?,

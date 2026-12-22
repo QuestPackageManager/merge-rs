@@ -18,7 +18,10 @@ Match the error text, then apply the fix. Errors from `build.rs` come with
 | `static` and the method's receiver disagree | `flags = ...` or `static` contradicts the receiver. | Let the receiver decide. Drop `static` from the flags. |
 | `unknown method flag` / `unknown type flag` | Typo or unsupported word. | Use a listed word or a raw int literal. |
 | `generic types need an explicit type string` | Generic that is not `Gc<T>`/`Name_N<..>`. | `#[merge(type = "...")]` (field) or `#[merge(ty = "...")]` (param). |
-| ``ByRef` (a managed ref) has no manifest spelling`` | `ByRef<T>` param or field. | Use `#[merge(ty = "T*")]`, or pass the value. |
+| `a field cannot be a managed ref` | A `ByRef<T>` field. | Store the value, or a raw pointer. |
+| `attribute values are literals, ...` | A const or an enum member as a value. | Its number: `1`, or `1 as Path::To::Enum` for an `object` parameter. |
+| `` `X` has a `property:` attribute, but it is no accessor`` | The method is not `get_X() -> T` / `set_X(T)`, or the two types differ. | Fix the signature, or drop `property:`. |
+| In game: `Attribute Ns.X has no constructor for the N given arguments` | Wrong arguments, or optional ones left out. | Give all of them, in order, with the C# types. |
 | `type path is only a bindings-crate prefix` | Path like `bs_cordl::Foo` where `Foo` is only a module. | Write the full type path. |
 | `tuple-struct fields need #[merge(name = "...")]` | Unnamed field. | Use named fields. |
 | `declare the parent/interfaces either in the : clause or with parent = / implements =` | Both forms used. | Keep the `:` clause. |
@@ -27,9 +30,10 @@ Match the error text, then apply the fix. Errors from `build.rs` come with
 | `native fields need the parent as a binding path` | String parent. Its size is unknown. | Use the bs-cordl path for the parent. |
 | `native fields need a reference type` | `#[merge(native)]` on a `struct` (value type). | Make it a `class`, or drop the native field. |
 | `native fields need a named-field struct` | Tuple struct. | Use named fields. |
-| `a type with native fields gets its Finalize from the macro` | A hand-written `Finalize` next to native fields. | Move the body to `impl Drop for Ty`, outside the block. |
-| `a type with native fields cannot take self by value` | An exported method with a `self` receiver. | `&self` or `&mut self` |
-| `impl Drop for X would never run` | `Drop` on a class without native fields. | Make the state it releases a `#[merge(native)]` field. |
+| `X gets its Finalize from the macro` | A hand-written `Finalize` on a type with native fields or a `Drop` impl. | Move the body to `impl Drop for X`, outside the block. |
+| `a type with native fields or a Drop impl cannot take self by value` | An exported method with a `self` receiver. | `&self` or `&mut self` |
+| `X or its parent implements Drop, but the build script gave X no finalizer` | The build script did not see the impl: no `emit_manifests` in build.rs, an impl written by a macro, or a parent from another crate. | Write `impl Drop for X` (it may be empty) directly in a file under `src`. |
+| `Drop on a value type never runs` | `Drop` on a `struct`. | Make it a `class`. |
 | `unknown field flag` | A bare word other than `native`. | `#[merge(native)]` |
 | `integer literal out of range` / `unsupported binary operator` / named const in flags | The build script evaluates literals only. | Use literal ints joined with `\|`. |
 

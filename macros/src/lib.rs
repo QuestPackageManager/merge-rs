@@ -25,7 +25,7 @@ use syn::parse_macro_input;
 ///     // `: Parent, Interface, ...` names the parent and interfaces on
 ///     // the declaration (`Zenject::Context` is abstract, has real
 ///     // virtuals); the type also derefs to its parent, like cordl.
-///     #[merge("MyMod", "MyNamespace", attributes = 0x100021)] // TypeAttributes (optional)
+///     #[merge("MyMod", "MyNamespace", sealed)] // TypeAttributes (optional)
 ///     pub class Foo : bs_cordl::Zenject::Context, bs_cordl::System::IDisposable {                          // `class` = reference type (`struct` = value type)
 ///         x: i32,                              // inferred: int32
 ///         y: Gc<bs_cordl::UnityEngine::Transform>, // Gc unwrapped, roots stripped
@@ -72,7 +72,8 @@ use syn::parse_macro_input;
 ///
 /// Field options (`#[merge(...)]` on each field): `type` / `ty` (manifest
 /// ref or binding path; inferred from the Rust type when omitted), `name`,
-/// `attributes`.
+/// `attributes` (FieldAttributes: `private | initonly` or integers; default
+/// public).
 ///
 /// Method options: signature flag words `virtual fn` (fill a base vtable
 /// slot) and `new fn` (claim a fresh one), in any order and around `pub` -
@@ -80,7 +81,7 @@ use syn::parse_macro_input;
 /// (default the Rust fn name), flag words (`virtual`, `final`, `newslot`,
 /// ... ORed onto the defaults: public | hidebysig | static-from-receiver;
 /// `trait impl` methods are always virtual, plus final | newslot for
-/// interfaces), `flags` (raw replacement: integer or `virtual | 0x100`),
+/// interfaces), `flags` (raw replacement: `virtual | newslot`, or an integer),
 /// `iflags`, `symbol` (default `__merge_<Type>_<name>`, the generated
 /// shim), `overrides = "Ns.Base.Type::MethodName"` (implied for `trait
 /// impl` methods, which must target the parent or a declared interface).
@@ -99,5 +100,8 @@ use syn::parse_macro_input;
 #[proc_macro]
 pub fn merge_type(input: TokenStream) -> TokenStream {
     let def = parse_macro_input!(input as mergegen::merge_type::Def);
-    mergegen::merge_type::expand(&def).into()
+    // Which types the manifest gives a finalizer, from the build script.
+    let finalized = std::env::var(mergegen::scan::FINALIZED_ENV)
+        .is_ok_and(|list| list.split(',').any(|ty| def.item.ident == ty));
+    mergegen::merge_type::expand(&def, finalized).into()
 }

@@ -251,15 +251,16 @@ Rules. The first two are compile errors. The rest are on you. See
   `bool`, `Option<Box<T>>`, `Option<NonNull<T>>`, `Option<&T>`. A bare `Vec`,
   `String` or `Box` is undefined behaviour when zeroed. Wrap it in
   `Option<Box<..>>` and create it lazily.
-- **Cleanup is `Drop`.** The macro generates a `Finalize` override that drops
-  the instance when the GC collects it, so owned native fields need no code. For
-  cleanup of its own, the type implements `Drop` in a plain
-  `impl Drop for HitCounter` outside the block. It runs first, with the native
-  fields still alive; then the parent and the fields are dropped. Do not declare
-  `Finalize` or take `self` by value on such a type, and do not implement `Drop`
-  on a class without native fields: all three are compile errors. If a C# parent
-  has a finalizer, call it from `drop`. `drop` runs on il2cpp's finalizer thread,
-  so do not touch Unity objects or other managed references in it.
+- **Cleanup is `Drop`.** A class with native fields, or with an `impl Drop`, is
+  dropped when the GC collects it, so owned native fields need no code. For
+  cleanup of its own, write a plain `impl Drop for HitCounter` outside the block.
+  Native fields are not required for that. It runs first, with the native fields
+  still alive; then they are dropped; then the parent's `Finalize` is called (C#
+  or `merge_type!`), so never call it yourself. Do not declare `Finalize` or take
+  `self` by value on such a type: both are compile errors. The build script finds
+  the impl by reading `src`, so write it directly, not through another macro.
+  `drop` runs on il2cpp's finalizer thread, so do not touch Unity objects or
+  other managed references in it.
 - **Not scanned by the GC.** Never store `Gc<T>` or other managed pointers in a
   native field. The GC can free what they point to. Keep managed references in
   il2cpp fields.
@@ -274,10 +275,11 @@ Rules. The first two are compile errors. The rest are on you. See
 | `Gc<T>` | `T` |
 | `bs_cordl::Ns::Type` (`cordl`, `crate`, `__il`, `libil2cpp`, `Il2Cpp` roots also stripped) | `Ns.Type` |
 | `Il2CppString` / `Il2CppObject` / `Il2CppArray` | `System.String` / `System.Object` / `System.Array` |
-| `List_1<T>` (any `Name_N<..>`) | ``Ns.List`1`` (the definition. Instantiations are not expressible.) |
+| `List_1<i32>` (any `Name_N<..>`) | ``Ns.List`1<int32>``. Inside `#[merge(...)]` write it as `List_1::<i32>`. |
 | `&T`, `*const T`, `*mut T` | `T*` |
 | `[T; N]` | `T[]` |
-| `ByRef<T>` and friends | rejected. Use `#[merge(ty = "T*")]` on the param. |
+| `ByRef<T>`, `ByRefMut<T>`, `ByRefReadOnly<T>` | `T&`. Params and returns only: rejected on a field. |
+| methods `get_X` / `set_X` | also declare the property `X` |
 | any other generic | needs `#[merge(type = "...")]` (field) / `#[merge(ty = "...")]` (param) |
 
 ## 6. Attribute options
@@ -297,8 +299,18 @@ the defaults), `overrides = "Ns.Declaring::Method"`, `symbol`, `iflags`. Numbers
 must be literal expressions (`0x6 | 0x80`). Named consts do not work: the build
 script parses source text and never evaluates it.
 
-Field `#[merge(...)]`: `type`/`ty`, `name`, `attributes`, or `native` alone
+Field `#[merge(...)]`: `type`/`ty`, `name`, `attributes` (default `public`; words
+like `private | initonly`), or `native` alone
 (Rust-only, see section 4).
+
+C# attributes go in `#[attribute(...)]`, on the declaration, a field, a method or
+a parameter: `#[attribute(bs_cordl::Zenject::InjectAttribute(Id = "x", Optional = true))]`.
+The type is a binding path (enable its cordl feature) or a string, always with the
+full class name (`InjectAttribute`). Values: literals, `null`, `typeof(Path)`,
+`[a, b]`. Enum members are numbers, with `as Path::To::Enum` only for `object`
+parameters. Give optional constructor arguments too. For the property of a
+`get_X`/`set_X` method write `#[attribute(property: Path)]`. Not allowed on
+`#[merge(native)]` fields.
 
 ## 7. Verify before you finish
 

@@ -6,7 +6,8 @@
 //! A type with native fields is dropped like any Rust value when the GC
 //! collects it: the macro generates the il2cpp finalizer that does so. Owned
 //! fields need no code ([`HitHistory`]); for cleanup of its own, a type
-//! implements `Drop` ([`NoteTracker`]).
+//! implements `Drop` ([`NoteTracker`]), with or without native fields. The
+//! parent's finalizer, if it has one, runs last.
 //!
 //! Native fields start zeroed and the GC does not scan them: use types for
 //! which all-zero bytes are valid (`Option<Box<T>>`, integers) and keep

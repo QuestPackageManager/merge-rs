@@ -37,11 +37,18 @@
 //! The receiver decides static-ness: a Rust receiver means an instance
 //! method (the shim passes the raw instance pointer back in); no receiver
 //! means a C# static (the shim takes no instance argument). Default
-//! method flags: Public | HideBySig (0x86), plus Static (0x10) for statics.
+//! method flags: Public | HideBySig, plus Static for statics.
 //! The default symbol is [`symbol`], called by both the macro (which emits
 //! the shim) and the build-script scanner (which writes the manifest), so
 //! the two cannot drift.
 
+use crate::tabledefs::{
+    METHOD_ATTRIBUTE_ABSTRACT, METHOD_ATTRIBUTE_ASSEM, METHOD_ATTRIBUTE_FAM_AND_ASSEM,
+    METHOD_ATTRIBUTE_FAM_OR_ASSEM, METHOD_ATTRIBUTE_FAMILY, METHOD_ATTRIBUTE_FINAL,
+    METHOD_ATTRIBUTE_HIDE_BY_SIG, METHOD_ATTRIBUTE_MEMBER_ACCESS_MASK, METHOD_ATTRIBUTE_NEW_SLOT,
+    METHOD_ATTRIBUTE_PRIVATE, METHOD_ATTRIBUTE_PUBLIC, METHOD_ATTRIBUTE_RT_SPECIAL_NAME,
+    METHOD_ATTRIBUTE_SPECIAL_NAME, METHOD_ATTRIBUTE_STATIC, METHOD_ATTRIBUTE_VIRTUAL,
+};
 use proc_macro2::{Ident, Span};
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
@@ -49,7 +56,8 @@ use syn::spanned::Spanned;
 use syn::{FnArg, ItemImpl, ItemStruct, Pat, ReturnType, Signature, Type};
 
 use crate::attrs::Kvs;
-use crate::model::{Decl, Method, Param, TypeCheck};
+use crate::custom_attributes;
+use crate::model::{self, Decl, Method, Param, TypeCheck};
 use crate::parse;
 
 /// Options of `#[merge(...)]` on an exported method.
@@ -65,9 +73,6 @@ pub struct Def {
     pub impls: Vec<ItemImpl>,
     /// Generated export shims, one per exported method.
     pub shims: Vec<Shim>,
-    /// The generated finalizer shim, when native fields exist: it drops the
-    /// instance as a Rust value.
-    pub finalizer: Option<proc_macro2::TokenStream>,
 }
 
 /// One exported method: everything the macro needs to emit its shim.
@@ -86,6 +91,9 @@ pub struct Shim {
     pub arg_names: Vec<Ident>,
     /// How the shim passes the instance (`None` for statics).
     pub recv: Recv,
+    /// The method is the type's own finalizer: the shim calls the parent's
+    /// after it.
+    pub finalizer: bool,
 }
 
 /// How an exported method receives the instance, translated to the shim's
@@ -104,16 +112,16 @@ pub enum Recv {
 impl Parse for Def {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let (mut item, is_class, inherit) = item_struct_or_class(input)?;
-        let is_merge = |a: &&syn::Attribute| a.path().is_ident("merge");
-        let attrs: Vec<syn::Attribute> = item.attrs.iter().filter(is_merge).cloned().collect();
+        let is_helper = |a: &&syn::Attribute| custom_attributes::is_helper(a);
+        let attrs: Vec<syn::Attribute> = item.attrs.iter().filter(is_helper).cloned().collect();
         let mut decl =
             parse::decl_from(&attrs, &item.ident, &struct_data(&item), is_class, &inherit)?;
         // The helper attributes are consumed here; everything else passes
         // on. (A function-like macro has no helper-attribute registration,
         // so they must not survive into the output.)
-        item.attrs.retain(|a| !a.path().is_ident("merge"));
+        item.attrs.retain(|a| !custom_attributes::is_helper(a));
         for field in item.fields.iter_mut() {
-            field.attrs.retain(|a| !a.path().is_ident("merge"));
+            field.attrs.retain(|a| !custom_attributes::is_helper(a));
         }
         // The manifest was read from the fields as written; only now does
         // the Rust struct get the runtime's layout.
@@ -173,12 +181,23 @@ impl Parse for Def {
             impls.push(item_impl);
         }
 
+        if let Some(method) = model::misplaced_property_attributes(&decl.methods) {
+            return Err(syn::Error::new_spanned(
+                &item.ident,
+                format!(
+                    "`{}` has a `property:` attribute, but it is no accessor of a property: \
+                     those are `get_X() -> T` and `set_X(T)`, with the same `T`",
+                    method.rust_ident
+                ),
+            ));
+        }
+
         // `implements` is a promise the manifest makes to the runtime: the
         // type fills the interface's method slots. Every interface must
         // therefore carry a `trait impl` block exporting its methods, or
         // the declared type loads with dangling interface slots.
         for iface in &decl.interfaces {
-            let want = base_name(iface.rsplit('.').next().unwrap_or(iface));
+            let want = base_name(last_name(iface));
             if !implemented.iter().any(|t| trait_base_name(t) == want) {
                 return Err(syn::Error::new_spanned(
                     &item.ident,
@@ -193,14 +212,15 @@ impl Parse for Def {
             }
         }
 
-        let finalizer = attach_finalizer(&mut decl, &item.ident, &shims)?;
+        if !decl.native_fields.is_empty() {
+            attach_finalizer(&mut decl, &item.ident, &shims)?;
+        }
 
         Ok(Self {
             decl,
             item,
             impls,
             shims,
-            finalizer,
         })
     }
 }
@@ -509,10 +529,8 @@ fn name_assert(tc: &TypeCheck) -> Option<proc_macro2::TokenStream> {
     }
     let path = &tc.path;
     let span = path.span();
-    let (ns, name) = match tc.ref_name.rsplit_once('.') {
-        Some((ns, name)) => (ns, name),
-        None => ("", tc.ref_name.as_str()),
-    };
+    let definition = parse::definition_ref(&tc.ref_name);
+    let (ns, name) = definition.rsplit_once('.').unwrap_or(("", definition));
     let ns = syn::LitStr::new(ns, span);
     let name = syn::LitStr::new(name, span);
     let msg = syn::LitStr::new(
@@ -564,29 +582,26 @@ enum Origin<'a> {
     },
 }
 
-/// MethodAttributes' member-access field: values, not independent bits.
-const METHOD_ACCESS_MASK: u32 = 0x7;
-
 /// `MethodAttributes` bits spellable by name as bare options or in
 /// `flags =` expressions (`#[merge(virtual, final)]`,
-/// `flags = virtual | 0x100`). Access bits are alternatives; the default
+/// `flags = virtual | newslot`). Access bits are alternatives; the default
 /// is `public`, and `static` is implied by - and checked against - the
 /// signature's receiver.
-const METHOD_FLAGS: &[(&str, i64)] = &[
-    ("virtual", 0x40),
-    ("final", 0x20),
-    ("hidebysig", 0x80),
-    ("newslot", 0x100),
-    ("static", 0x10),
-    ("abstract", 0x400),
-    ("specialname", 0x800),
-    ("rtspecialname", 0x1000),
-    ("public", 0x6),
-    ("private", 0x1),
-    ("family", 0x4),
-    ("assembly", 0x2),
-    ("famorassem", 0x3),
-    ("famorasfam", 0x5),
+const METHOD_FLAGS: &[(&str, u32)] = &[
+    ("virtual", METHOD_ATTRIBUTE_VIRTUAL),
+    ("final", METHOD_ATTRIBUTE_FINAL),
+    ("hidebysig", METHOD_ATTRIBUTE_HIDE_BY_SIG),
+    ("newslot", METHOD_ATTRIBUTE_NEW_SLOT),
+    ("static", METHOD_ATTRIBUTE_STATIC),
+    ("abstract", METHOD_ATTRIBUTE_ABSTRACT),
+    ("specialname", METHOD_ATTRIBUTE_SPECIAL_NAME),
+    ("rtspecialname", METHOD_ATTRIBUTE_RT_SPECIAL_NAME),
+    ("public", METHOD_ATTRIBUTE_PUBLIC),
+    ("private", METHOD_ATTRIBUTE_PRIVATE),
+    ("family", METHOD_ATTRIBUTE_FAMILY),
+    ("assembly", METHOD_ATTRIBUTE_ASSEM),
+    ("famorassem", METHOD_ATTRIBUTE_FAM_OR_ASSEM),
+    ("famandassem", METHOD_ATTRIBUTE_FAM_AND_ASSEM),
 ];
 
 /// Give the struct the managed instance layout, so the `&Self` the shims
@@ -594,7 +609,8 @@ const METHOD_FLAGS: &[(&str, i64)] = &[
 ///
 /// Always `#[repr(C)]` (declaration order, C alignment: what il2cpp's own
 /// field layout follows). A reference type additionally gets the
-/// cordl-style `__cordl_parent` prefix: the parent binding when the parent
+/// cordl-style `__cordl_parent` prefix: the parent binding (in a
+/// `ManuallyDrop`: the parent's own `Finalize` drops it) when the parent
 /// is a Rust path, or the bare object header (`klass`, `monitor`) for the
 /// default `System.Object` parent. A string parent has no Rust type to
 /// measure, so it gets no prefix; value types are unboxed and have none.
@@ -606,10 +622,7 @@ fn apply_layout(item: &mut ItemStruct, decl: &crate::model::Decl) {
         return;
     }
     let prefix_ty: Type = match (&decl.parent_path, &decl.parent) {
-        (Some(p), _) => Type::Path(syn::TypePath {
-            qself: None,
-            path: p.path.clone(),
-        }),
+        (Some(p), _) => syn::parse_quote!(::core::mem::ManuallyDrop<#p>),
         (None, None) => syn::parse_quote!(::libil2cpp::Il2CppObject),
         (None, Some(_)) => return,
     };
@@ -767,8 +780,7 @@ fn takes_trait_impl(input: ParseStream) -> bool {
         return false;
     }
     // Skip the trait path, then look for `for`.
-    let _ = syn::Path::parse_mod_style(&ahead);
-    ahead.peek(syn::Token![for])
+    ahead.parse::<syn::Path>().is_ok() && ahead.peek(syn::Token![for])
 }
 
 /// The trait path of an `impl Trait for Type` (checked to be a trait impl
@@ -796,14 +808,14 @@ fn trait_impl_path(item: &ItemImpl) -> syn::Result<syn::Path> {
 /// strips generic arity (`IDictionary_2` implements ``IDictionary`2``).
 fn resolve_trait_base(decl: &Decl, trait_name: &str) -> syn::Result<(String, bool)> {
     if let Some(parent) = &decl.parent
-        && base_name(parent.rsplit('.').next().unwrap_or(parent)) == trait_base_name(trait_name)
+        && base_name(last_name(parent)) == trait_base_name(trait_name)
     {
         return Ok((parent.clone(), false));
     }
     if let Some(iface) = decl
         .interfaces
         .iter()
-        .find(|i| base_name(i.rsplit('.').next().unwrap_or(i)) == trait_base_name(trait_name))
+        .find(|i| base_name(last_name(i)) == trait_base_name(trait_name))
     {
         return Ok((iface.clone(), true));
     }
@@ -819,6 +831,12 @@ fn resolve_trait_base(decl: &Decl, trait_name: &str) -> syn::Result<(String, boo
             decl.interfaces,
         ),
     ))
+}
+
+/// The last name in a type reference, without type arguments.
+fn last_name(reference: &str) -> &str {
+    let definition = parse::definition_ref(reference);
+    definition.rsplit('.').next().unwrap_or(definition)
 }
 
 /// A type name without generic arity: ``List`1`` and `List_1` both spell
@@ -908,10 +926,10 @@ fn export_methods(
         methods.push(method);
         shims.push(shim);
         // Helper attributes are manifest inputs, not real Rust attributes.
-        rust_fn.attrs.retain(|a| !a.path().is_ident("merge"));
+        rust_fn.attrs.retain(|a| !custom_attributes::is_helper(a));
         for arg in &mut rust_fn.sig.inputs {
             if let FnArg::Typed(t) = arg {
-                t.attrs.retain(|a| !a.path().is_ident("merge"));
+                t.attrs.retain(|a| !custom_attributes::is_helper(a));
             }
         }
     }
@@ -980,6 +998,7 @@ fn exported_method(
         params.push(Param {
             name: pname.to_string(),
             ty,
+            custom_attributes: custom_attributes::collect(&t.attrs, type_checks)?,
         });
         arg_names.push(pname);
     }
@@ -1000,26 +1019,37 @@ fn exported_method(
     // on exactly these bits - so a `trait impl` method gets virtual (plus
     // final + newslot for interfaces, as C# compiles implicit interface
     // implementations) without being asked.
-    let mut flags = 0x0006u32 | 0x0080 | if recv == Recv::Static { 0x10 } else { 0 };
+    let mut flags = METHOD_ATTRIBUTE_PUBLIC | METHOD_ATTRIBUTE_HIDE_BY_SIG;
+    if recv == Recv::Static {
+        flags |= METHOD_ATTRIBUTE_STATIC;
+    }
     match origin {
         Origin::Plain => {}
         Origin::Keyword { virtual_, newslot } => {
-            flags |= if virtual_ { 0x40 } else { 0 } | (if newslot { 0x100 } else { 0 });
+            if virtual_ {
+                flags |= METHOD_ATTRIBUTE_VIRTUAL;
+            }
+            if newslot {
+                flags |= METHOD_ATTRIBUTE_NEW_SLOT;
+            }
         }
         Origin::Trait { base: _, iface } => {
-            flags |= if iface { 0x40 | 0x20 | 0x100 } else { 0x40 };
+            flags |= METHOD_ATTRIBUTE_VIRTUAL;
+            if iface {
+                flags |= METHOD_ATTRIBUTE_FINAL | METHOD_ATTRIBUTE_NEW_SLOT;
+            }
         }
     }
     // Bare flag words (`#[merge(virtual, final)]`) OR onto the defaults,
-    // except access words, which are alternatives in the 0x7 mask and
+    // except access words, which are alternatives to each other and
     // replace the default `public`; `flags = ...` (literals or
-    // `virtual | 0x100`) replaces everything.
+    // `virtual | newslot`) replaces everything.
     for word in kvs.take_flag_words() {
         match METHOD_FLAGS.iter().find(|(n, _)| word == *n) {
-            Some((_, bit)) if (*bit as u32) & !METHOD_ACCESS_MASK == 0 => {
-                flags = (flags & !METHOD_ACCESS_MASK) | *bit as u32;
+            Some((_, bit)) if bit & !METHOD_ATTRIBUTE_MEMBER_ACCESS_MASK == 0 => {
+                flags = (flags & !METHOD_ATTRIBUTE_MEMBER_ACCESS_MASK) | *bit;
             }
-            Some((_, bit)) => flags |= *bit as u32,
+            Some((_, bit)) => flags |= *bit,
             None => {
                 return Err(syn::Error::new(
                     word.span(),
@@ -1040,7 +1070,9 @@ fn exported_method(
     }
     // Virtual dispatch needs an instance to dispatch on, and a vtable
     // slot to claim or fill - a static method has neither.
-    if flags & 0x10 != 0 && flags & (0x40 | 0x100) != 0 {
+    if flags & METHOD_ATTRIBUTE_STATIC != 0
+        && flags & (METHOD_ATTRIBUTE_VIRTUAL | METHOD_ATTRIBUTE_NEW_SLOT) != 0
+    {
         return Err(syn::Error::new(
             fn_span,
             "`virtual`/`new` and `static` are mutually exclusive: a static method \
@@ -1048,7 +1080,7 @@ fn exported_method(
         ));
     }
     // The static bit must agree with the signature however it was set.
-    if (flags & 0x10 != 0) != (recv == Recv::Static) {
+    if (flags & METHOD_ATTRIBUTE_STATIC != 0) != (recv == Recv::Static) {
         return Err(syn::Error::new(
             fn_span,
             format!(
@@ -1071,7 +1103,10 @@ fn exported_method(
         // different name than the Rust fn).
         Some((s, span)) => Some(parse::parse_override(&s).map_err(|e| syn::Error::new(span, e))?),
         None => match origin {
-            Origin::Trait { base, .. } => Some(format!("{base}::{}", sig.ident)),
+            Origin::Trait { base, .. } => {
+                // Methods belong to the definition of a generic type.
+                Some(format!("{}::{}", parse::definition_ref(base), sig.ident))
+            }
             Origin::Plain | Origin::Keyword { .. } => None,
         },
     };
@@ -1090,6 +1125,7 @@ fn exported_method(
         None => symbol(decl_name, &name),
     };
 
+    let attributes = custom_attributes::collect_with_property(attrs, type_checks)?;
     let method = Method {
         name,
         return_ty,
@@ -1099,7 +1135,15 @@ fn exported_method(
         symbol: Some(symbol.clone()),
         overrides,
         rust_ident: sig.ident.to_string(),
+        custom_attributes: attributes.own,
+        property_attributes: attributes.property,
     };
+    let finalizer = recv == Recv::Borrow
+        && method.params.is_empty()
+        && method
+            .overrides
+            .as_deref()
+            .is_some_and(|o| o.ends_with("::Finalize"));
     let shim = Shim {
         symbol,
         qualified,
@@ -1107,6 +1151,7 @@ fn exported_method(
         sig: sig.clone(),
         arg_names,
         recv,
+        finalizer,
     };
     Ok((method, shim))
 }
@@ -1147,6 +1192,7 @@ impl Shim {
             sig,
             arg_names,
             recv,
+            finalizer,
         } = self;
         let ident = Ident::new(symbol, Span::call_site());
         // The extern signature replaces the Rust receiver with the raw
@@ -1173,6 +1219,12 @@ impl Shim {
                 },
             ),
         };
+        let body = if *finalizer {
+            let parent_finalize = parent_finalize(struct_ident);
+            quote! { unsafe { #qualified(#call_args); #parent_finalize } }
+        } else {
+            quote! { unsafe { #qualified(#call_args) } }
+        };
         quote! {
             #[doc(hidden)]
             #[allow(
@@ -1180,7 +1232,8 @@ impl Shim {
                 missing_abi,
                 unused_variables,
                 improper_ctypes_definitions,
-                clippy::missing_safety_doc
+                clippy::missing_safety_doc,
+                clippy::not_unsafe_ptr_arg_deref
             )]
             #[unsafe(no_mangle)]
             pub extern "C" fn #ident(#recv_decl #(#inputs)*) #output {
@@ -1188,7 +1241,7 @@ impl Shim {
                 // symbol with the raw instance pointer (instance methods)
                 // and ABI-compatible arguments, exactly mirroring this
                 // signature - the contract of `merge_types.json` symbols.
-                unsafe { #qualified(#call_args) }
+                #body
             }
         }
     }
@@ -1196,13 +1249,16 @@ impl Shim {
 
 /// The emitted items plus the manifest-identity consts, binding-path
 /// checks, and export shims: what the `merge_type!` macro expands to.
-pub fn expand(def: &Def) -> proc_macro2::TokenStream {
+///
+/// `finalized`: the build script gave the type a `Finalize` in the manifest
+/// (it is in [`crate::scan::EmitOut::finalized`]). Types with native fields
+/// always have one.
+pub fn expand(def: &Def, finalized: bool) -> proc_macro2::TokenStream {
     let Def {
         decl,
         item,
         impls,
         shims,
-        finalizer,
     } = def;
     let ident = &item.ident;
     let namespace = &decl.namespace;
@@ -1221,7 +1277,14 @@ pub fn expand(def: &Def) -> proc_macro2::TokenStream {
         .collect();
     let shim_toks: Vec<_> = shims.iter().map(Shim::to_tokens).collect();
     let native_size = native_size_static(item, decl);
-    let drop_check = drop_check(item, decl);
+    let finalizer = if finalized || !decl.native_fields.is_empty() {
+        if let Err(e) = reject_by_value(shims) {
+            return e.to_compile_error();
+        }
+        finalizer_shim(ident, decl)
+    } else {
+        drop_check(item, decl)
+    };
     let runtime_namespace = match &decl.runtime_namespace {
         Some(path) => quote!(::core::convert::AsRef::<str>::as_ref(&#path())),
         None => quote!(Self::MERGE_NAMESPACE),
@@ -1318,57 +1381,119 @@ pub fn expand(def: &Def) -> proc_macro2::TokenStream {
 
         #native_size
 
-        #drop_check
-
         #finalizer
 
         #( #shim_toks )*
     }
 }
 
-/// A type with native fields gets a `Finalize` override (il2cpp registers
-/// objects of a type with one for finalization) that drops the instance as
-/// a Rust value: the type's own `Drop` impl if it has one, then its parent
-/// and fields. `Drop` is the only cleanup hook, so a hand-written
-/// `Finalize` is rejected here.
-fn attach_finalizer(
-    decl: &mut crate::model::Decl,
-    struct_ident: &Ident,
-    shims: &[Shim],
-) -> syn::Result<Option<proc_macro2::TokenStream>> {
-    if decl.native_fields.is_empty() {
-        return Ok(None);
+/// Whether the type declares a `Finalize()` itself.
+fn declares_finalize(decl: &Decl) -> bool {
+    decl.methods
+        .iter()
+        .any(|m| m.name == "Finalize" && m.params.is_empty())
+}
+
+/// Give the type a `Finalize` override in the manifest (il2cpp registers
+/// objects of a type with one for finalization); [`finalizer_shim`] is its
+/// body. `Drop` is the only cleanup hook of such a type, so a hand-written
+/// `Finalize` is rejected.
+fn attach_finalizer(decl: &mut Decl, struct_ident: &Ident, shims: &[Shim]) -> syn::Result<()> {
+    if declares_finalize(decl) {
+        return Err(syn::Error::new_spanned(
+            struct_ident,
+            format!(
+                "`{struct_ident}` gets its `Finalize` from the macro, which drops the \
+                 instance; put the cleanup in `impl Drop for {struct_ident}`, outside the block"
+            ),
+        ));
     }
-    for (method, shim) in decl.methods.iter().zip(shims) {
-        if method.name == "Finalize" && method.params.is_empty() {
-            return Err(syn::Error::new(
-                shim.sig.ident.span(),
-                format!(
-                    "a type with native fields gets its `Finalize` from the macro, which \
-                     drops the instance; put the cleanup in `impl Drop for {struct_ident}`, \
-                     outside the block"
-                ),
+    reject_by_value(shims)?;
+    decl.generated_finalizer = true;
+    decl.methods.push(Method {
+        name: "Finalize".to_string(),
+        return_ty: "void".to_string(),
+        params: Vec::new(),
+        // `protected override void Finalize()`
+        flags: i64::from(
+            METHOD_ATTRIBUTE_FAMILY | METHOD_ATTRIBUTE_VIRTUAL | METHOD_ATTRIBUTE_HIDE_BY_SIG,
+        ),
+        iflags: 0,
+        symbol: Some(symbol(&decl.name, "Finalize")),
+        overrides: Some("System.Object::Finalize".to_string()),
+        rust_ident: "Finalize".to_string(),
+        custom_attributes: Vec::new(),
+        property_attributes: Vec::new(),
+    });
+    Ok(())
+}
+
+/// A by-value shim would `ptr::read` the instance and drop that copy, and
+/// the finalizer would then drop the same instance again.
+fn reject_by_value(shims: &[Shim]) -> syn::Result<()> {
+    match shims.iter().find(|s| s.recv == Recv::Value) {
+        Some(shim) => Err(syn::Error::new(
+            shim.sig.ident.span(),
+            "a type with native fields or a `Drop` impl cannot take `self` by value: the \
+             call would drop an instance the GC still owns; use `&self` or `&mut self`",
+        )),
+        None => Ok(()),
+    }
+}
+
+impl Def {
+    /// Give a type without native fields a finalizer, because it or its
+    /// parent implements `Drop`. The scanner calls this: the `impl` is
+    /// outside the block, so the block alone does not show it.
+    pub(crate) fn finalize(&mut self) -> syn::Result<()> {
+        if self.decl.value_type {
+            return Err(syn::Error::new_spanned(
+                &self.item.ident,
+                "`Drop` on a value type never runs: il2cpp copies values freely and does not \
+                 finalize them; make it a `class`",
             ));
         }
-        // The shim would `ptr::read` the instance and drop that copy, and
-        // the finalizer would then drop the same native fields again.
-        if shim.recv == Recv::Value {
-            return Err(syn::Error::new(
-                shim.sig.ident.span(),
-                "a type with native fields cannot take `self` by value: the call would \
-                 drop fields the instance still owns; use `&self` or `&mut self`",
+        if !self.item.generics.params.is_empty() {
+            return Err(syn::Error::new_spanned(
+                &self.item.ident,
+                "a generic type cannot implement `Drop`: its finalizer needs one exported symbol",
             ));
         }
+        attach_finalizer(&mut self.decl, &self.item.ident, &self.shims)
     }
+}
+
+/// Call the `Finalize` of the parent on `_this`, as the C# compiler does at
+/// the end of every `~Foo()`.
+fn parent_finalize(struct_ident: &Ident) -> proc_macro2::TokenStream {
+    quote! {
+        // The parent of the declared class, not of the instance's, which may
+        // be a subclass.
+        if let ::core::option::Option::Some(__parent) =
+            <#struct_ident>::merge_class().and_then(|__class| __class.parent())
+            && let ::core::result::Result::Ok(__finalize) =
+                __parent.find_method_unchecked("Finalize", 0)
+        {
+            // Like the runtime, ignore what a finalizer throws.
+            let _ = __finalize.invoke_raw(_this, &mut []);
+        }
+    }
+}
+
+/// The body of the manifest's `Finalize`: drops the instance as a Rust
+/// value (its own `Drop` impl if it has one, then its fields), then calls
+/// the parent's `Finalize`: the finalizer of a C# parent, or the `Drop` of a
+/// declared one.
+fn finalizer_shim(struct_ident: &Ident, decl: &Decl) -> proc_macro2::TokenStream {
     let fields = decl
         .native_fields
         .iter()
         .map(|f| Ident::new(f, Span::call_site()));
-    let symbol = symbol(&decl.name, "Finalize");
-    let sym = Ident::new(&symbol, Span::call_site());
-    let finalizer = quote! {
+    let sym = Ident::new(&symbol(&decl.name, "Finalize"), Span::call_site());
+    let parent_finalize = parent_finalize(struct_ident);
+    quote! {
         #[doc(hidden)]
-        #[allow(non_snake_case)]
+        #[allow(non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
         #[unsafe(no_mangle)]
         pub extern "C" fn #sym(_this: *mut ::core::ffi::c_void) {
             // SAFETY: il2cpp's finalizer thread calls this once the object
@@ -1380,52 +1505,34 @@ fn attach_finalizer(
                 let __this = _this.cast::<#struct_ident>();
                 ::core::ptr::drop_in_place(__this);
                 #( ::core::ptr::write_bytes(::core::ptr::addr_of_mut!((*__this).#fields), 0, 1); )*
+                #parent_finalize
             }
         }
-    };
-    decl.methods.push(crate::model::Method {
-        name: "Finalize".to_string(),
-        return_ty: "void".to_string(),
-        params: Vec::new(),
-        // family | virtual | hidebysig: `protected override void Finalize()`.
-        flags: 0x4 | 0x40 | 0x80,
-        iflags: 0,
-        symbol: Some(symbol),
-        overrides: Some("System.Object::Finalize".to_string()),
-        rust_ident: "Finalize".to_string(),
-    });
-    Ok(Some(finalizer))
+    }
 }
 
-/// Without native fields there is no generated finalizer (the manifest is
-/// written from the block alone, which cannot show a `Drop` impl outside
-/// it), so an `impl Drop` would silently never run: make it a compile
-/// error. The inherent const exists only for `T: Drop` and then shadows the
-/// trait's.
-fn drop_check(item: &ItemStruct, decl: &Decl) -> Option<proc_macro2::TokenStream> {
-    if decl.value_type || !decl.native_fields.is_empty() || !item.generics.params.is_empty() {
-        return None;
+/// For a type the build script gave no finalizer: a compile error if the
+/// compiler knows it needs dropping after all (the scanner reads source
+/// text, so it misses an `impl Drop` that another macro writes, or a parent
+/// from another crate), instead of a `Drop` that silently never runs.
+fn drop_check(item: &ItemStruct, decl: &Decl) -> proc_macro2::TokenStream {
+    if decl.value_type || !item.generics.params.is_empty() {
+        return quote! {};
     }
     let ident = &item.ident;
     let message = format!(
-        "`impl Drop for {ident}` would never run: only a type with `#[merge(native)]` fields \
-         is finalized; make the state it releases a native field"
+        "`{ident}` or its parent implements `Drop`, but the build script gave `{ident}` no \
+         finalizer to run it. Call `mergegen::emit_manifests` from build.rs, and write \
+         `impl Drop for {ident}` (it may be empty) directly in a file under src"
     );
-    Some(quote! {
-        #[doc(hidden)]
-        #[allow(dead_code, drop_bounds)]
-        const _: () = {
-            struct __Probe<__T>(::core::marker::PhantomData<__T>);
-            trait __NoDrop {
-                const HAS_DROP: bool = false;
-            }
-            impl<__T> __NoDrop for __Probe<__T> {}
-            impl<__T: ::core::ops::Drop> __Probe<__T> {
-                const HAS_DROP: bool = true;
-            }
-            ::core::assert!(!<__Probe<#ident>>::HAS_DROP, #message);
-        };
-    })
+    // The parent is in a `ManuallyDrop`, so ask about it separately.
+    let parent = decl.parent_path.iter();
+    quote! {
+        const _: () = ::core::assert!(
+            !::core::mem::needs_drop::<#ident>() #( && !::core::mem::needs_drop::<#parent>() )*,
+            #message
+        );
+    }
 }
 
 /// The exported `int32` Merge reads as the native tail's size (the
