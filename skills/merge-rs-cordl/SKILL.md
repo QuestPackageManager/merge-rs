@@ -242,7 +242,7 @@ merge_type! {
 ```
 
 Rules. The first two are compile errors. The rest are on you. See
-`examples/cordl_mod/src/native.rs` for both finalizer forms.
+`examples/cordl_mod/src/native.rs` for a type with and without its own `Drop`.
 - Native fields go **after** every il2cpp field.
 - They need a `class` whose parent is a binding path, or no parent. A string
   parent's size is unknown, and a value type has no object to extend.
@@ -251,15 +251,15 @@ Rules. The first two are compile errors. The rest are on you. See
   `bool`, `Option<Box<T>>`, `Option<NonNull<T>>`, `Option<&T>`. A bare `Vec`,
   `String` or `Box` is undefined behaviour when zeroed. Wrap it in
   `Option<Box<..>>` and create it lazily.
-- **Dropped by a finalizer.** The GC never runs Rust `Drop`. A type with native
-  fields therefore gets a `Finalize` override that drops them in place and then
-  zeroes them. If the type declares no `Finalize`, the macro generates one. If
-  it declares its own, it must be
-  `#[merge(overrides = "System.Object::Finalize", family)] virtual fn Finalize(&mut self)`.
-  Its body runs first, with the native fields still alive, and the drops run
-  after it. The generated finalizer does not call the parent's. If the parent has
-  a finalizer, write your own and call the parent's there. Finalizers run on
-  il2cpp's finalizer thread, so do not touch Unity objects inside them.
+- **Cleanup is `Drop`.** The macro generates a `Finalize` override that drops
+  the instance when the GC collects it, so owned native fields need no code. For
+  cleanup of its own, the type implements `Drop` in a plain
+  `impl Drop for HitCounter` outside the block. It runs first, with the native
+  fields still alive; then the parent and the fields are dropped. Do not declare
+  `Finalize` or take `self` by value on such a type, and do not implement `Drop`
+  on a class without native fields: all three are compile errors. If a C# parent
+  has a finalizer, call it from `drop`. `drop` runs on il2cpp's finalizer thread,
+  so do not touch Unity objects or other managed references in it.
 - **Not scanned by the GC.** Never store `Gc<T>` or other managed pointers in a
   native field. The GC can free what they point to. Keep managed references in
   il2cpp fields.

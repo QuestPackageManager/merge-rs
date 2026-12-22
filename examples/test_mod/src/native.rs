@@ -1,4 +1,4 @@
-//! A native field on a parentless type, dropped by the generated finalizer.
+//! A native field on a parentless type, dropped when the GC collects the object.
 
 use std::collections::HashMap;
 
@@ -8,7 +8,7 @@ merge_type! {
     /// No parent means `System.Object`: the struct gets the bare object
     /// header as its prefix, so native fields work here too. The
     /// `HashMap` is Rust-only (never in the manifest) and starts as `None`
-    /// in the zeroed instance; the macro-generated `Finalize` drops it, and
+    /// in the zeroed instance; it is dropped, and
     /// with it every `String`, when the GC collects the object.
     #[merge(assembly = "TestMod", namespace = "TestMod")]
     pub class TestCache {

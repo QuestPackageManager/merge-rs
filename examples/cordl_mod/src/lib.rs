@@ -105,5 +105,5 @@ pub mod context {
     }
 }
 
-/// Rust-only (`#[merge(native)]`) fields and their finalizers.
+/// Rust-only (`#[merge(native)]`) fields and `Drop`.
 pub mod native;

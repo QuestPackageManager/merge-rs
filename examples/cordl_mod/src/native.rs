@@ -3,9 +3,10 @@
 //! the il2cpp fields. None of it is in the manifest: the macro exports the
 //! tail's size and Merge grows the instance by it.
 //!
-//! The GC never runs Rust destructors, so a type with native fields gets a
-//! `Finalize` override that drops them: generated when the type declares
-//! none ([`HitHistory`]), or appended after the type's own ([`NoteTracker`]).
+//! A type with native fields is dropped like any Rust value when the GC
+//! collects it: the macro generates the il2cpp finalizer that does so. Owned
+//! fields need no code ([`HitHistory`]); for cleanup of its own, a type
+//! implements `Drop` ([`NoteTracker`]).
 //!
 //! Native fields start zeroed and the GC does not scan them: use types for
 //! which all-zero bytes are valid (`Option<Box<T>>`, integers) and keep
@@ -14,10 +15,8 @@
 use merge_rs_macros::merge_type;
 
 merge_type! {
-    /// The generated finalizer. No `Finalize` here, so the macro emits
-    /// `protected override Finalize`, which drops `misses` and `history`
-    /// when the GC collects the component: the `Vec` is freed without any
-    /// code in this type.
+    /// No cleanup code: `history` is dropped, and its `Vec` freed, when the
+    /// GC collects the component.
     #[merge("CordlMod", "CordlMod")]
     pub class HitHistory : bs_cordl::UnityEngine::MonoBehaviour {
         pub hits: i32,
@@ -43,8 +42,8 @@ merge_type! {
         }
     }
 }
-/// Plain Rust state with a `Drop` impl. As a native field it is dropped
-/// by the type's finalizer, like any owned Rust value.
+
+/// Plain Rust state owned by a [`NoteTracker`].
 #[derive(Default)]
 pub struct Session {
     hits: Vec<i32>,
@@ -59,13 +58,6 @@ impl Session {
     /// Hand finished data somewhere (a file, a stats service, ...).
     fn flush(&mut self) {
         self.flushed = self.hits.len();
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        // Release whatever the session holds (handles, buffers, ...).
-        // Runs on il2cpp's finalizer thread, after `Finalize` below.
     }
 }
 
@@ -91,18 +83,16 @@ merge_type! {
                 session.record(combo);
             }
         }
+    }
+}
 
-        /// The type's own finalizer. The macro keeps this one instead of
-        /// generating another, and its shim drops the native fields
-        /// *after* the body returns: `session` is still alive here, and
-        /// `Session::drop` runs right after. A finalizer must override
-        /// `Object::Finalize` and take `&self`/`&mut self`; anything else
-        /// is a compile error.
-        #[merge(overrides = "System.Object::Finalize", family)]
-        virtual fn Finalize(&mut self) {
-            if let Some(session) = self.session.as_mut() {
-                session.flush();
-            }
+/// Runs when the GC collects the component, before the native fields are
+/// dropped, so `session` is still alive here. This is il2cpp's finalizer
+/// thread: do not touch Unity objects or other managed references.
+impl Drop for NoteTracker {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            session.flush();
         }
     }
 }

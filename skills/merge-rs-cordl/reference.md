@@ -27,7 +27,9 @@ Match the error text, then apply the fix. Errors from `build.rs` come with
 | `native fields need the parent as a binding path` | String parent. Its size is unknown. | Use the bs-cordl path for the parent. |
 | `native fields need a reference type` | `#[merge(native)]` on a `struct` (value type). | Make it a `class`, or drop the native field. |
 | `native fields need a named-field struct` | Tuple struct. | Use named fields. |
-| `with native fields, Finalize also drops them, so it must be the finalizer` | A `Finalize` without an `overrides` of `...::Finalize`, or without a `&self`/`&mut self` receiver. | `#[merge(overrides = "System.Object::Finalize", family)] virtual fn Finalize(&mut self)` |
+| `a type with native fields gets its Finalize from the macro` | A hand-written `Finalize` next to native fields. | Move the body to `impl Drop for Ty`, outside the block. |
+| `a type with native fields cannot take self by value` | An exported method with a `self` receiver. | `&self` or `&mut self` |
+| `impl Drop for X would never run` | `Drop` on a class without native fields. | Make the state it releases a `#[merge(native)]` field. |
 | `unknown field flag` | A bare word other than `native`. | `#[merge(native)]` |
 | `integer literal out of range` / `unsupported binary operator` / named const in flags | The build script evaluates literals only. | Use literal ints joined with `\|`. |
 

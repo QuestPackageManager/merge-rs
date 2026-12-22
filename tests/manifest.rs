@@ -901,7 +901,7 @@ merge_type! {
     assert_eq!(ty["sizeOffsetSymbol"], "__merge_HitCounter__native_size");
 
     // The GC never runs Rust destructors: a generated `protected override
-    // Finalize` drops the native fields.
+    // Finalize` drops the instance.
     let methods = ty["methods"].as_array().unwrap();
     assert_eq!(methods.len(), 1);
     assert_eq!(methods[0]["name"], "Finalize");
@@ -911,47 +911,32 @@ merge_type! {
 }
 
 #[test]
-fn an_own_finalize_runs_before_the_native_drops() {
-    // A declared finalizer is kept (no second `Finalize`); its shim drops
-    // the native fields after the body.
-    let src = r#"
-merge_type! {
+fn native_fields_reject_methods_that_fight_the_drop() {
+    let with = |method: &str| {
+        format!(
+            r#"
+merge_type! {{
     #[merge(namespace = "HitMod")]
-    class HitCounter : bs_cordl::UnityEngine::MonoBehaviour {
+    class HitCounter : bs_cordl::UnityEngine::MonoBehaviour {{
         #[merge(native)]
         history: Option<Box<Vec<f32>>>,
-    }
+    }}
 
-    export impl HitCounter {
-        #[merge(overrides = "System.Object::Finalize", family)]
-        virtual fn Finalize(&mut self) {}
-    }
-}
-"#;
-    let (_dir, out) = emit("own-finalize", &[("lib.rs", src)], None);
-    let m = read(&out.join("merge_types.json"));
-    let methods = m["types"][0]["methods"].as_array().unwrap();
-    assert_eq!(methods.len(), 1);
-    assert_eq!(methods[0]["symbol"], "__merge_HitCounter_Finalize");
-}
+    export impl HitCounter {{
+        {method}
+    }}
+}}
+"#
+        )
+    };
+    // Cleanup goes in `Drop`; the finalizer is the macro's.
+    let own = r#"#[merge(overrides = "System.Object::Finalize", family)]
+        virtual fn Finalize(&mut self) {}"#;
+    let errs = errors("own-finalize", &with(own));
+    assert!(errs[0].contains("impl Drop for HitCounter"), "{errs:?}");
 
-#[test]
-fn an_own_finalize_must_be_the_finalizer() {
-    let src = r#"
-merge_type! {
-    #[merge(namespace = "HitMod")]
-    class HitCounter : bs_cordl::UnityEngine::MonoBehaviour {
-        #[merge(native)]
-        history: Option<Box<Vec<f32>>>,
-    }
-
-    export impl HitCounter {
-        pub fn Finalize(&self) {}
-    }
-}
-"#;
-    let errs = errors("plain-finalize", src);
-    assert!(errs[0].contains("must be the finalizer"), "{errs:?}");
+    let errs = errors("native-by-value", &with("pub fn Take(self) {}"));
+    assert!(errs[0].contains("`self` by value"), "{errs:?}");
 }
 
 #[test]

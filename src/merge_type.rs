@@ -65,8 +65,8 @@ pub struct Def {
     pub impls: Vec<ItemImpl>,
     /// Generated export shims, one per exported method.
     pub shims: Vec<Shim>,
-    /// The generated finalizer shim, when native fields exist and the type
-    /// declares no `Finalize` of its own (that one gets the drops instead).
+    /// The generated finalizer shim, when native fields exist: it drops the
+    /// instance as a Rust value.
     pub finalizer: Option<proc_macro2::TokenStream>,
 }
 
@@ -86,9 +86,6 @@ pub struct Shim {
     pub arg_names: Vec<Ident>,
     /// How the shim passes the instance (`None` for statics).
     pub recv: Recv,
-    /// Native fields to drop after the call: set on the type's own
-    /// `Finalize` so its body runs before the native tail goes away.
-    pub drop_natives: Vec<Ident>,
 }
 
 /// How an exported method receives the instance, translated to the shim's
@@ -196,7 +193,7 @@ impl Parse for Def {
             }
         }
 
-        let finalizer = attach_finalizer(&mut decl, &item.ident, &mut shims)?;
+        let finalizer = attach_finalizer(&mut decl, &item.ident, &shims)?;
 
         Ok(Self {
             decl,
@@ -1110,7 +1107,6 @@ fn exported_method(
         sig: sig.clone(),
         arg_names,
         recv,
-        drop_natives: Vec::new(),
     };
     Ok((method, shim))
 }
@@ -1151,7 +1147,6 @@ impl Shim {
             sig,
             arg_names,
             recv,
-            drop_natives: natives,
         } = self;
         let ident = Ident::new(symbol, Span::call_site());
         // The extern signature replaces the Rust receiver with the raw
@@ -1178,18 +1173,6 @@ impl Shim {
                 },
             ),
         };
-        let body = if natives.is_empty() {
-            quote! { unsafe { #qualified(#call_args) } }
-        } else {
-            let drops = drop_natives(struct_ident, natives);
-            quote! {
-                unsafe {
-                    let __ret = #qualified(#call_args);
-                    #drops
-                    __ret
-                }
-            }
-        };
         quote! {
             #[doc(hidden)]
             #[allow(
@@ -1205,7 +1188,7 @@ impl Shim {
                 // symbol with the raw instance pointer (instance methods)
                 // and ABI-compatible arguments, exactly mirroring this
                 // signature - the contract of `merge_types.json` symbols.
-                #body
+                unsafe { #qualified(#call_args) }
             }
         }
     }
@@ -1238,6 +1221,7 @@ pub fn expand(def: &Def) -> proc_macro2::TokenStream {
         .collect();
     let shim_toks: Vec<_> = shims.iter().map(Shim::to_tokens).collect();
     let native_size = native_size_static(item, decl);
+    let drop_check = drop_check(item, decl);
     let runtime_namespace = match &decl.runtime_namespace {
         Some(path) => quote!(::core::convert::AsRef::<str>::as_ref(&#path())),
         None => quote!(Self::MERGE_NAMESPACE),
@@ -1334,70 +1318,71 @@ pub fn expand(def: &Def) -> proc_macro2::TokenStream {
 
         #native_size
 
+        #drop_check
+
         #finalizer
 
         #( #shim_toks )*
     }
 }
 
-/// Drop each native field of the instance at `_this` in place, then zero
-/// it: the GC never runs Rust destructors, and zeroed is the state native
-/// fields are documented to accept, so a repeated finalize (resurrection,
-/// `ReRegisterForFinalize`) drops nothing twice.
-fn drop_natives(struct_ident: &Ident, fields: &[Ident]) -> proc_macro2::TokenStream {
-    quote! {
-        let __this = _this.cast::<#struct_ident>();
-        #(
-            let __field = ::core::ptr::addr_of_mut!((*__this).#fields);
-            ::core::ptr::drop_in_place(__field);
-            ::core::ptr::write_bytes(__field, 0, 1);
-        )*
-    }
-}
-
-/// Native fields are dropped by a `Finalize` override (il2cpp registers
-/// objects of a type with one for finalization). A `Finalize` the type
-/// declares itself keeps its body and drops the native fields after it;
-/// otherwise one is generated, with C#'s `protected override` flags.
+/// A type with native fields gets a `Finalize` override (il2cpp registers
+/// objects of a type with one for finalization) that drops the instance as
+/// a Rust value: the type's own `Drop` impl if it has one, then its parent
+/// and fields. `Drop` is the only cleanup hook, so a hand-written
+/// `Finalize` is rejected here.
 fn attach_finalizer(
     decl: &mut crate::model::Decl,
     struct_ident: &Ident,
-    shims: &mut [Shim],
+    shims: &[Shim],
 ) -> syn::Result<Option<proc_macro2::TokenStream>> {
     if decl.native_fields.is_empty() {
         return Ok(None);
     }
-    let fields: Vec<Ident> = decl
-        .native_fields
-        .iter()
-        .map(|f| Ident::new(f, Span::call_site()))
-        .collect();
-    if let Some(own) = decl
-        .methods
-        .iter()
-        .find(|m| m.name == "Finalize" && m.params.is_empty())
-    {
-        let shim = shims
-            .iter_mut()
-            .find(|s| Some(&s.symbol) == own.symbol.as_ref())
-            .expect("every exported method has a shim");
-        if !own
-            .overrides
-            .as_deref()
-            .is_some_and(|o| o.ends_with("::Finalize"))
-            || shim.recv != Recv::Borrow
-        {
+    for (method, shim) in decl.methods.iter().zip(shims) {
+        if method.name == "Finalize" && method.params.is_empty() {
             return Err(syn::Error::new(
                 shim.sig.ident.span(),
-                "with native fields, `Finalize` also drops them, so it must be the \
-                 finalizer: `#[merge(overrides = \"System.Object::Finalize\")] \
-                 virtual fn Finalize(&mut self)`",
+                format!(
+                    "a type with native fields gets its `Finalize` from the macro, which \
+                     drops the instance; put the cleanup in `impl Drop for {struct_ident}`, \
+                     outside the block"
+                ),
             ));
         }
-        shim.drop_natives = fields;
-        return Ok(None);
+        // The shim would `ptr::read` the instance and drop that copy, and
+        // the finalizer would then drop the same native fields again.
+        if shim.recv == Recv::Value {
+            return Err(syn::Error::new(
+                shim.sig.ident.span(),
+                "a type with native fields cannot take `self` by value: the call would \
+                 drop fields the instance still owns; use `&self` or `&mut self`",
+            ));
+        }
     }
+    let fields = decl
+        .native_fields
+        .iter()
+        .map(|f| Ident::new(f, Span::call_site()));
     let symbol = symbol(&decl.name, "Finalize");
+    let sym = Ident::new(&symbol, Span::call_site());
+    let finalizer = quote! {
+        #[doc(hidden)]
+        #[allow(non_snake_case)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn #sym(_this: *mut ::core::ffi::c_void) {
+            // SAFETY: il2cpp's finalizer thread calls this once the object
+            // is unreachable, with the raw instance pointer. The native
+            // fields are zeroed afterwards, a state they must accept, so
+            // finalizing again (`ReRegisterForFinalize`) does not drop
+            // their old values twice.
+            unsafe {
+                let __this = _this.cast::<#struct_ident>();
+                ::core::ptr::drop_in_place(__this);
+                #( ::core::ptr::write_bytes(::core::ptr::addr_of_mut!((*__this).#fields), 0, 1); )*
+            }
+        }
+    };
     decl.methods.push(crate::model::Method {
         name: "Finalize".to_string(),
         return_ty: "void".to_string(),
@@ -1405,22 +1390,42 @@ fn attach_finalizer(
         // family | virtual | hidebysig: `protected override void Finalize()`.
         flags: 0x4 | 0x40 | 0x80,
         iflags: 0,
-        symbol: Some(symbol.clone()),
+        symbol: Some(symbol),
         overrides: Some("System.Object::Finalize".to_string()),
         rust_ident: "Finalize".to_string(),
     });
-    let sym = Ident::new(&symbol, Span::call_site());
-    let drops = drop_natives(struct_ident, &fields);
-    Ok(Some(quote! {
+    Ok(Some(finalizer))
+}
+
+/// Without native fields there is no generated finalizer (the manifest is
+/// written from the block alone, which cannot show a `Drop` impl outside
+/// it), so an `impl Drop` would silently never run: make it a compile
+/// error. The inherent const exists only for `T: Drop` and then shadows the
+/// trait's.
+fn drop_check(item: &ItemStruct, decl: &Decl) -> Option<proc_macro2::TokenStream> {
+    if decl.value_type || !decl.native_fields.is_empty() || !item.generics.params.is_empty() {
+        return None;
+    }
+    let ident = &item.ident;
+    let message = format!(
+        "`impl Drop for {ident}` would never run: only a type with `#[merge(native)]` fields \
+         is finalized; make the state it releases a native field"
+    );
+    Some(quote! {
         #[doc(hidden)]
-        #[allow(non_snake_case)]
-        #[unsafe(no_mangle)]
-        pub extern "C" fn #sym(_this: *mut ::core::ffi::c_void) {
-            // SAFETY: il2cpp's finalizer thread calls this once the object
-            // is unreachable, with the raw instance pointer.
-            unsafe { #drops }
-        }
-    }))
+        #[allow(dead_code, drop_bounds)]
+        const _: () = {
+            struct __Probe<__T>(::core::marker::PhantomData<__T>);
+            trait __NoDrop {
+                const HAS_DROP: bool = false;
+            }
+            impl<__T> __NoDrop for __Probe<__T> {}
+            impl<__T: ::core::ops::Drop> __Probe<__T> {
+                const HAS_DROP: bool = true;
+            }
+            ::core::assert!(!<__Probe<#ident>>::HAS_DROP, #message);
+        };
+    })
 }
 
 /// The exported `int32` Merge reads as the native tail's size (the
