@@ -206,6 +206,59 @@ Consequences:
   instances (`AddComponent`, Zenject `Bind<..>().AsSingle()`, `il2cpp_object_new`).
 - Value types (`struct` keyword) get `#[repr(C)]` and no prefix.
 
+### Native (Rust-only) fields
+
+Mark a field `#[merge(native)]` to keep Rust state that il2cpp cannot describe:
+`Vec`, `HashMap`, `Box<dyn ..>`, Rust enums, handles. Native fields are **not**
+in the manifest. They live in a tail behind the il2cpp fields. The macro exports
+the tail's size (`__merge_<Type>__native_size`), the manifest names only that
+symbol (`sizeOffsetSymbol`), and Merge grows the instance by it.
+
+```rust
+merge_type! {
+    #[merge(namespace = "HitMod")]
+    pub class HitCounter : bs_cordl::UnityEngine::MonoBehaviour {
+        label: Gc<bs_cordl::TMPro::TextMeshProUGUI>,   // il2cpp fields first
+        hits: i32,
+        #[merge(native)]
+        history: Option<Box<Vec<f32>>>,                 // then the native tail
+        #[merge(native)]
+        best_streak: u32,
+    }
+
+    export impl HitCounter {
+        pub fn OnNoteHit(&mut self) {
+            self.hits += 1;
+            self.history.get_or_insert_with(Default::default).push(1.0);
+        }
+
+    }
+}
+```
+
+Rules. The first two are compile errors. The rest are on you. See
+`examples/cordl_mod/src/native.rs` for both finalizer forms.
+- Native fields go **after** every il2cpp field.
+- They need a `class` whose parent is a binding path, or no parent. A string
+  parent's size is unknown, and a value type has no object to extend.
+- **Zeroed at start.** il2cpp allocates zeroed memory and runs no Rust
+  constructor. Use types for which all-zero bytes are valid: integers, floats,
+  `bool`, `Option<Box<T>>`, `Option<NonNull<T>>`, `Option<&T>`. A bare `Vec`,
+  `String` or `Box` is undefined behaviour when zeroed. Wrap it in
+  `Option<Box<..>>` and create it lazily.
+- **Dropped by a finalizer.** The GC never runs Rust `Drop`. A type with native
+  fields therefore gets a `Finalize` override that drops them in place and then
+  zeroes them. If the type declares no `Finalize`, the macro generates one. If
+  it declares its own, it must be
+  `#[merge(overrides = "System.Object::Finalize", family)] virtual fn Finalize(&mut self)`.
+  Its body runs first, with the native fields still alive, and the drops run
+  after it. The generated finalizer does not call the parent's. If the parent has
+  a finalizer, write your own and call the parent's there. Finalizers run on
+  il2cpp's finalizer thread, so do not touch Unity objects inside them.
+- **Not scanned by the GC.** Never store `Gc<T>` or other managed pointers in a
+  native field. The GC can free what they point to. Keep managed references in
+  il2cpp fields.
+
 ## 5. Type mapping cheatsheet
 
 | Rust | Manifest |
@@ -237,7 +290,8 @@ the defaults), `overrides = "Ns.Declaring::Method"`, `symbol`, `iflags`. Numbers
 must be literal expressions (`0x6 | 0x80`). Named consts do not work: the build
 script parses source text and never evaluates it.
 
-Field `#[merge(...)]`: `type`/`ty`, `name`, `attributes`.
+Field `#[merge(...)]`: `type`/`ty`, `name`, `attributes`, or `native` alone
+(Rust-only, see section 4).
 
 ## 7. Verify before you finish
 

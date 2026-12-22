@@ -249,15 +249,36 @@ pub fn decl_from(
     // name, which only the package (not one parsed block) knows.
 
     let mut fields = Vec::new();
+    let mut native_fields: Vec<String> = Vec::new();
     match data {
         Data::Struct(DataStruct { fields: f, .. }) => match f {
             Fields::Named(named) => {
                 for field in &named.named {
+                    let rust_name = field.ident.as_ref().map(ToString::to_string);
+                    if is_native(field)? {
+                        native_fields.push(rust_name.unwrap_or_default());
+                        continue;
+                    }
+                    if let Some(native) = native_fields.last() {
+                        return Err(syn::Error::new(
+                            field.span(),
+                            format!(
+                                "il2cpp field after native field `{native}`: native fields \
+                                 are a tail behind every il2cpp field, so put them last"
+                            ),
+                        ));
+                    }
                     fields.push(field_from(field, None, &mut type_checks)?);
                 }
             }
             Fields::Unnamed(unnamed) => {
                 for (i, field) in unnamed.unnamed.iter().enumerate() {
+                    if is_native(field)? {
+                        return Err(syn::Error::new(
+                            field.span(),
+                            "native fields need a named-field struct",
+                        ));
+                    }
                     let generated = format!("field{i}");
                     fields.push(field_from(field, Some(&generated), &mut type_checks)?);
                 }
@@ -273,6 +294,28 @@ pub fn decl_from(
         }
     }
 
+    let size_offset_symbol = if native_fields.is_empty() {
+        None
+    } else {
+        // The tail starts where the parent's and the declared fields end;
+        // only a Rust parent type has a size the compiler can measure.
+        if value_type {
+            return Err(syn::Error::new(
+                ident.span(),
+                "native fields need a reference type (`class`): a value type \
+                 has no managed object to append them to",
+            ));
+        }
+        if parent.is_some() && parent_path.is_none() {
+            return Err(syn::Error::new(
+                ident.span(),
+                "native fields need the parent as a binding path, not a string: \
+                 its size decides where the native tail starts",
+            ));
+        }
+        Some(crate::merge_type::symbol(&name, "_native_size"))
+    };
+
     Ok(Decl {
         rust_ident: ident.to_string(),
         assembly,
@@ -286,9 +329,32 @@ pub fn decl_from(
         type_enum,
         value_type,
         size_offset,
+        size_offset_symbol,
+        native_fields,
         methods: Vec::new(),
         type_checks,
     })
+}
+
+/// Whether a field is `#[merge(native)]`: Rust-only storage behind the
+/// il2cpp fields, never in the manifest. It takes no other options.
+fn is_native(f: &syn::Field) -> syn::Result<bool> {
+    let mut kvs = Kvs::collect(&f.attrs, "merge")?;
+    let words = kvs.take_flag_words();
+    let mut native = false;
+    for word in &words {
+        if word != "native" {
+            return Err(syn::Error::new(
+                word.span(),
+                format!("unknown field flag `{word}`; expected `native`"),
+            ));
+        }
+        native = true;
+    }
+    if native {
+        kvs.reject_remaining("merge", &[])?;
+    }
+    Ok(native)
 }
 
 fn field_from(

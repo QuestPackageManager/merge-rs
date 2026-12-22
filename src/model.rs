@@ -51,6 +51,11 @@ pub struct Decl {
     /// Bytes added to the computed instance size (`OffsetSize`), e.g. for
     /// native-only tail data.
     pub size_offset: i64,
+    /// The exported `int32` holding the native tail's size (Merge adds it
+    /// to `size_offset`); set when the type has `#[merge(native)]` fields.
+    pub size_offset_symbol: Option<String>,
+    /// Rust names of the `#[merge(native)]` fields, in order.
+    pub native_fields: Vec<String>,
     pub methods: Vec<Method>,
     /// Binding paths the attributes referenced (`parent = crate::Ns::T`,
     /// `interfaces = [...]`, field `type = ...`). The macro existence-
@@ -129,6 +134,8 @@ struct TypeEntry<'a> {
     value_type: bool,
     #[serde(skip_serializing_if = "is_default_i32")]
     size_offset: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_offset_symbol: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     fields: Vec<FieldEntry<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -189,6 +196,7 @@ fn type_entry(d: &Decl) -> TypeEntry<'_> {
         type_enum: &d.type_enum,
         value_type: d.value_type,
         size_offset: d.size_offset as i32,
+        size_offset_symbol: d.size_offset_symbol.as_deref(),
         fields: d
             .fields
             .iter()

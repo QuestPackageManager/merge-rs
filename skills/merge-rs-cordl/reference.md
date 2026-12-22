@@ -23,6 +23,12 @@ Match the error text, then apply the fix. Errors from `build.rs` come with
 | `tuple-struct fields need #[merge(name = "...")]` | Unnamed field. | Use named fields. |
 | `declare the parent/interfaces either in the : clause or with parent = / implements =` | Both forms used. | Keep the `:` clause. |
 | `merge takes at most two positional options` | Extra positional string. | `#[merge("Assembly", "Namespace", name = "...")]` |
+| `il2cpp field after native field` | A managed field follows a `#[merge(native)]` one. | Move native fields to the end. |
+| `native fields need the parent as a binding path` | String parent. Its size is unknown. | Use the bs-cordl path for the parent. |
+| `native fields need a reference type` | `#[merge(native)]` on a `struct` (value type). | Make it a `class`, or drop the native field. |
+| `native fields need a named-field struct` | Tuple struct. | Use named fields. |
+| `with native fields, Finalize also drops them, so it must be the finalizer` | A `Finalize` without an `overrides` of `...::Finalize`, or without a `&self`/`&mut self` receiver. | `#[merge(overrides = "System.Object::Finalize", family)] virtual fn Finalize(&mut self)` |
+| `unknown field flag` | A bare word other than `native`. | `#[merge(native)]` |
 | `integer literal out of range` / `unsupported binary operator` / named const in flags | The build script evaluates literals only. | Use literal ints joined with `\|`. |
 
 ## Runtime (Merge log, `adb logcat | grep -i merge`)
@@ -32,4 +38,5 @@ Match the error text, then apply the fix. Errors from `build.rs` come with
 | `override base Ns.T not found` | `overrides` names a type absent from metadata. | Fix the namespace or type. Nested types and other mods' types must exist before Merge runs. |
 | `base method M on Ns.T not found with N parameters` | M is declared on an ancestor of T, or the arity differs. | Name the **declaring** type in `overrides`. Match the parameter count, receiver excluded. |
 | `bad overrides reference` | Missing `::`. | `"Ns.Type::Method"` |
+| `needs size symbol __merge_T__native_size, which the codeFile does not export` (abort) | The `.so` is stale or `codeFile` is wrong. | Rebuild and ship the `.so` together with the manifest. Check `codeFile` in `build.rs`. |
 | Crash calling a method on the custom type | Missing `__merge_*` export, or an empty vtable slot from one of the errors above. | `llvm-nm -D` the `.so`. Fix the logged override errors. |

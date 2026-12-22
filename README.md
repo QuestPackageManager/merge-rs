@@ -131,11 +131,15 @@ One `merge_type!` block per type: the declaration, `export impl` blocks, `trait 
 | `parent` / `implements` | same job as the `:` clause (conflicts with it) |
 | `attributes` | TypeAttributes: words (`sealed`), `sealed \| 0x400000`, or raw ints |
 | `type_enum` / `value_type` | override the kind the keyword picked (rarely needed) |
-| `size_offset` | extra instance bytes for native-only tail data (rarely needed) |
+| `size_offset` | extra instance bytes on top of the `#[merge(native)]` tail (rarely needed) |
 
 ### Fields
 
 Type is inferred from Rust (`i32`→`int32`, `&T`→`T*`, `[i32; 4]`→`int32[]`, `System::String`→`System.String`). Override with `#[merge(type = "...", name = "...", attributes = ...)]`.
+
+`#[merge(native)]` makes a Rust-only field (`Vec`, `HashMap`, enums, ...): it is not in the manifest. Native fields form a tail after the il2cpp fields. The macro exports its size as `__merge_<Type>__native_size`, the manifest names that symbol (`sizeOffsetSymbol`), and Merge grows the instance by it. Native fields must come last and need a `class` with a binding-path parent (or none). They start zeroed and are not scanned by the GC: use zero-valid types (`Option<Box<T>>`, integers) and keep `Gc<T>` in il2cpp fields.
+
+The GC never runs Rust destructors, so a type with native fields gets a finalizer that drops them (in place, then zeroed). With no `Finalize` of its own, the macro generates `protected override Finalize`. A `Finalize` the type declares (`#[merge(overrides = "System.Object::Finalize", family)] virtual fn Finalize(&mut self)`) is kept, and its shim drops the native fields after its body returns. If the parent has a finalizer, write your own `Finalize` and call it there, because the generated one does not chain to the base. Examples: `examples/cordl_mod/src/native.rs`, `examples/test_mod/src/native.rs`.
 
 ### Methods
 

@@ -94,3 +94,6 @@ merge_type! {
         pub b: f32,
     }
 }
+
+/// Rust-only (`#[merge(native)]`) fields and their generated finalizer.
+pub mod native;

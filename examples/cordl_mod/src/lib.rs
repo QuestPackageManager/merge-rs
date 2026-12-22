@@ -104,3 +104,6 @@ pub mod context {
         }
     }
 }
+
+/// Rust-only (`#[merge(native)]`) fields and their finalizers.
+pub mod native;

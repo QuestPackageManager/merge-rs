@@ -850,6 +850,152 @@ merge_type! {
 }
 
 #[test]
+fn native_fields_stay_out_of_the_manifest() {
+    // `#[merge(native)]` fields are Rust-only storage behind the il2cpp
+    // fields: the manifest lists none of them, only the exported symbol
+    // holding their size, which Merge adds to the instance size.
+    let src = r#"
+merge_type! {
+    #[merge(namespace = "HitMod")]
+    class HitCounter : bs_cordl::UnityEngine::MonoBehaviour {
+        hits: i32,
+        #[merge(native)]
+        history: Option<Box<Vec<f32>>>,
+        #[merge(native)]
+        best_streak: u32,
+    }
+}
+"#;
+    let (_dir, out) = emit("native-fields", &[("lib.rs", src)], Some("libhit.so"));
+    let m = read(&out.join("merge_types.json"));
+    let ty = &m["types"][0];
+    let names: Vec<&str> = ty["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["hits"]);
+    assert_eq!(ty["sizeOffsetSymbol"], "__merge_HitCounter__native_size");
+
+    // The GC never runs Rust destructors: a generated `protected override
+    // Finalize` drops the native fields.
+    let methods = ty["methods"].as_array().unwrap();
+    assert_eq!(methods.len(), 1);
+    assert_eq!(methods[0]["name"], "Finalize");
+    assert_eq!(methods[0]["flags"], 0x4 | 0x40 | 0x80);
+    assert_eq!(methods[0]["overrides"], "System.Object::Finalize");
+    assert_eq!(methods[0]["symbol"], "__merge_HitCounter_Finalize");
+}
+
+#[test]
+fn an_own_finalize_runs_before_the_native_drops() {
+    // A declared finalizer is kept (no second `Finalize`); its shim drops
+    // the native fields after the body.
+    let src = r#"
+merge_type! {
+    #[merge(namespace = "HitMod")]
+    class HitCounter : bs_cordl::UnityEngine::MonoBehaviour {
+        #[merge(native)]
+        history: Option<Box<Vec<f32>>>,
+    }
+
+    export impl HitCounter {
+        #[merge(overrides = "System.Object::Finalize", family)]
+        virtual fn Finalize(&mut self) {}
+    }
+}
+"#;
+    let (_dir, out) = emit("own-finalize", &[("lib.rs", src)], None);
+    let m = read(&out.join("merge_types.json"));
+    let methods = m["types"][0]["methods"].as_array().unwrap();
+    assert_eq!(methods.len(), 1);
+    assert_eq!(methods[0]["symbol"], "__merge_HitCounter_Finalize");
+}
+
+#[test]
+fn an_own_finalize_must_be_the_finalizer() {
+    let src = r#"
+merge_type! {
+    #[merge(namespace = "HitMod")]
+    class HitCounter : bs_cordl::UnityEngine::MonoBehaviour {
+        #[merge(native)]
+        history: Option<Box<Vec<f32>>>,
+    }
+
+    export impl HitCounter {
+        pub fn Finalize(&self) {}
+    }
+}
+"#;
+    let errs = errors("plain-finalize", src);
+    assert!(errs[0].contains("must be the finalizer"), "{errs:?}");
+}
+
+#[test]
+fn native_fields_without_any_have_no_size_symbol() {
+    let (_dir, out) = emit("no-native", &[("lib.rs", ONE)], None);
+    let m = read(&out.join("merge_types.json"));
+    assert!(m["types"][0].get("sizeOffsetSymbol").is_none());
+}
+
+#[test]
+fn native_fields_must_trail_the_il2cpp_fields() {
+    let src = r#"
+merge_type! {
+    #[merge(namespace = "HitMod")]
+    class HitCounter : bs_cordl::UnityEngine::MonoBehaviour {
+        #[merge(native)]
+        cache: u64,
+        hits: i32,
+    }
+}
+"#;
+    let errs = errors("native-order", src);
+    assert!(errs[0].contains("il2cpp field after native field `cache`"), "{errs:?}");
+}
+
+#[test]
+fn native_fields_need_a_measurable_reference_type() {
+    let string_parent = r#"
+merge_type! {
+    #[merge(namespace = "HitMod", parent = "UnityEngine.MonoBehaviour")]
+    class HitCounter {
+        #[merge(native)]
+        cache: u64,
+    }
+}
+"#;
+    let errs = errors("native-string-parent", string_parent);
+    assert!(errs[0].contains("parent as a binding path"), "{errs:?}");
+
+    let value_type = r#"
+merge_type! {
+    #[merge(namespace = "HitMod")]
+    struct Pair {
+        a: i32,
+        #[merge(native)]
+        cache: u64,
+    }
+}
+"#;
+    let errs = errors("native-valuetype", value_type);
+    assert!(errs[0].contains("need a reference type"), "{errs:?}");
+
+    let typo = r#"
+merge_type! {
+    #[merge(namespace = "HitMod")]
+    class C {
+        #[merge(nativ)]
+        cache: u64,
+    }
+}
+"#;
+    let errs = errors("native-typo", typo);
+    assert!(errs[0].contains("unknown field flag `nativ`"), "{errs:?}");
+}
+
+#[test]
 fn access_words_replace_the_default_access() {
     // Access is a 3-bit value, not flags: `private` ORed onto the default
     // `public` (0x6) would give 0x7, an invalid access level.
