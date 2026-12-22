@@ -470,6 +470,25 @@ fn manifest_files_are_named_after_the_crate() {
     assert!(out.join("chroma.json").is_file());
 }
 
+#[test]
+fn assembly_defaults_to_the_crate_name() {
+    // No `assembly`: the type lands in an image named after the crate
+    // (dashes become underscores, as in the crate name), never a shared one.
+    let src = r#"
+merge_type! {
+    #[merge(namespace = "HitMod")]
+    class HitCounter;
+}
+"#;
+    let dir = fixture("assembly-default", &[("lib.rs", src)]);
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"hit-mod\"\n").unwrap();
+    let out = dir.join("out");
+    mergegen::scan::emit(&dir, &out, None).unwrap();
+    let m = read(&out.join("hit-mod.json"));
+    assert_eq!(m["assemblyName"], "hit_mod");
+    assert_eq!(m["types"][0]["namespace"], "HitMod");
+}
+
 const ONE: &str = r#"
 merge_type! {
     #[merge(assembly = "Chroma", namespace = "Chroma")]

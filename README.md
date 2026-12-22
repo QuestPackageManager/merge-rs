@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 use merge_rs_macros::merge_type;
 
 merge_type! {
-    #[merge("MyMod", "MyMod")] // assembly, namespace
+    #[merge(namespace = "MyMod")] // assembly defaults to the crate name
     pub class MyBehaviour : "UnityEngine.Component" {
         pub amount: i32,                       // inferred: int32
         #[merge(type = "System.String")]
@@ -79,7 +79,7 @@ pub trait Context { fn InstallInstallers(&mut self); }
 pub trait IDisposable { fn Dispose(&self); }
 
 merge_type! {
-    #[merge("MyMod", "MyMod")]
+    #[merge(namespace = "MyMod")]
     pub class ModContext : bs_cordl::Zenject::Context, bs_cordl::System::IDisposable {
         transform: Gc<bs_cordl::UnityEngine::Transform>, // -> "UnityEngine.Transform"
         label: Gc<libil2cpp::Il2CppString>,              // -> "System.String"
@@ -127,7 +127,7 @@ One `merge_type!` block per type: the declaration, `export impl` blocks, `trait 
 | option | meaning |
 | --- | --- |
 | `("Assembly", "Namespace")` | positional shorthand for the two below |
-| `assembly` / `namespace` / `name` | image name (`<assembly>.dll`), namespace, type name (default the Rust ident) |
+| `assembly` / `namespace` / `name` | image name (`<assembly>.dll`, default the crate name with `-` → `_`), namespace, type name (default the Rust ident) |
 | `parent` / `implements` | same job as the `:` clause (conflicts with it) |
 | `attributes` | TypeAttributes: words (`sealed`), `sealed \| 0x400000`, or raw ints |
 | `type_enum` / `value_type` | override the kind the keyword picked (rarely needed) |

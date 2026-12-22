@@ -168,6 +168,15 @@ pub fn emit(
     })?;
     let stem = manifest_stem(package_dir);
     clear_stale(out_dir, &stem);
+    // Types that name no assembly go into one named after the crate
+    // (`my-mod` -> `my_mod.dll`), so mods never share a default image.
+    let crate_name = stem.replace('-', "_");
+    let mut decls = decls;
+    for decl in &mut decls {
+        if decl.assembly.is_empty() {
+            decl.assembly = crate_name.clone();
+        }
+    }
     let assemblies = model::assembly_names(&decls);
     if assemblies.len() == 1 {
         let path = out_dir.join(format!("{stem}.json"));

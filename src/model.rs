@@ -28,7 +28,8 @@ pub struct Decl {
     /// The Rust identifier the type is declared under; `#[merge_impl]`
     /// blocks on this name attach their methods here.
     pub rust_ident: String,
-    /// The assembly/image the type is merged into.
+    /// The assembly/image the type is merged into; empty when unset until
+    /// the emitter fills in the crate name.
     pub assembly: String,
     pub namespace: String,
     pub name: String,

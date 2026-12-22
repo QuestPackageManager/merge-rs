@@ -245,11 +245,8 @@ pub fn decl_from(
         .unwrap_or(default_attributes as i64);
     let size_offset = kvs.take_int("size_offset")?.unwrap_or(0);
     kvs.reject_remaining("merge", TYPE_ALLOWED)?;
-    let assembly = if assembly.is_empty() {
-        "CustomTypes".to_string()
-    } else {
-        assembly
-    };
+    // An unset assembly stays empty here: the emitter fills in the crate
+    // name, which only the package (not one parsed block) knows.
 
     let mut fields = Vec::new();
     match data {

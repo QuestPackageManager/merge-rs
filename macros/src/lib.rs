@@ -54,7 +54,8 @@ use syn::parse_macro_input;
 /// ```
 ///
 /// Container options (`#[merge(...)]` on the struct): the positional
-/// sugar `("Assembly", "Namespace")`, plus `assembly`, `namespace`,
+/// sugar `("Assembly", "Namespace")`, plus `assembly` (default: the
+/// crate name, `-` -> `_`), `namespace`,
 /// `name`, `parent` / `inherits` (type-ref string or binding path),
 /// The `: Parent, Iface, ...` clause is sugar for (and conflicts with)
 /// `parent` / `implements`; a path-form parent additionally emits cordl's
