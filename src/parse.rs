@@ -178,8 +178,10 @@ pub fn decl_from(
     let mut interfaces_attr = interfaces;
     let mut interfaces = interfaces_attr.take().unwrap_or_default();
     // Path-form interfaces, for the upcasts to them.
-    let mut interface_paths: Vec<ExprPath> =
-        type_checks[checks_before_interfaces..].iter().map(|c| c.path.clone()).collect();
+    let mut interface_paths: Vec<ExprPath> = type_checks[checks_before_interfaces..]
+        .iter()
+        .map(|c| c.path.clone())
+        .collect();
     if !inherit.is_empty() {
         if parent.is_some() || interfaces_attr.is_some() {
             return Err(syn::Error::new_spanned(

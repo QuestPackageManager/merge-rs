@@ -1381,7 +1381,10 @@ fn attach_finalizer(
             .iter_mut()
             .find(|s| Some(&s.symbol) == own.symbol.as_ref())
             .expect("every exported method has a shim");
-        if !own.overrides.as_deref().is_some_and(|o| o.ends_with("::Finalize"))
+        if !own
+            .overrides
+            .as_deref()
+            .is_some_and(|o| o.ends_with("::Finalize"))
             || shim.recv != Recv::Borrow
         {
             return Err(syn::Error::new(
@@ -1425,15 +1428,19 @@ fn attach_finalizer(
 /// alignment padding included, so il2cpp allocates every byte `&Self`
 /// spans. Only the compiler knows these sizes, hence a symbol rather than
 /// a number in the manifest.
-fn native_size_static(item: &ItemStruct, decl: &crate::model::Decl) -> Option<proc_macro2::TokenStream> {
+fn native_size_static(
+    item: &ItemStruct,
+    decl: &crate::model::Decl,
+) -> Option<proc_macro2::TokenStream> {
     let symbol = decl.size_offset_symbol.as_ref()?;
     let syn::Fields::Named(named) = &item.fields else {
         return None;
     };
-    let first_native = named
-        .named
-        .iter()
-        .position(|f| f.ident.as_ref().is_some_and(|i| decl.native_fields.contains(&i.to_string())))?;
+    let first_native = named.named.iter().position(|f| {
+        f.ident
+            .as_ref()
+            .is_some_and(|i| decl.native_fields.contains(&i.to_string()))
+    })?;
     // The layout prefix guarantees an il2cpp field (at least the parent)
     // before the tail.
     let last = &named.named[first_native.checked_sub(1)?];

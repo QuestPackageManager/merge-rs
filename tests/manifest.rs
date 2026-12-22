@@ -240,9 +240,14 @@ merge_type! {
     let (_dir, out) = emit("runtime-ns", &[("lib.rs", src)], None);
     let manifest = read(&out.join("merge_types.json"));
     assert_eq!(manifest["types"][0]["namespace"], "Base");
-    assert!(errors("runtime-ns-str", &src.replace("crate::names::namespace", "\"Ns\""))
+    assert!(
+        errors(
+            "runtime-ns-str",
+            &src.replace("crate::names::namespace", "\"Ns\"")
+        )
         .iter()
-        .any(|e| e.contains("`runtime_namespace` must be a Rust path")));
+        .any(|e| e.contains("`runtime_namespace` must be a Rust path"))
+    );
 }
 
 #[test]
@@ -969,7 +974,10 @@ merge_type! {
 }
 "#;
     let errs = errors("native-order", src);
-    assert!(errs[0].contains("il2cpp field after native field `cache`"), "{errs:?}");
+    assert!(
+        errs[0].contains("il2cpp field after native field `cache`"),
+        "{errs:?}"
+    );
 }
 
 #[test]
