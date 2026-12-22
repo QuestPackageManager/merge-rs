@@ -110,7 +110,7 @@ Translation rules:
 
 And two trait rules: a `trait impl` must target the declared parent or a declared interface (matched by the trait's last segment), and every declared interface **requires** one — an interface without its implementation would give the runtime dangling slots.
 
-The type derefs to its parent (cordl-style), so inherited methods like `get_Container()` resolve on `&self`.
+The struct gets the managed layout cordl uses: `#[repr(C)]` with the parent binding as a hidden first field (`__cordl_parent`; the object header when there is no parent), so `self.field` in an exported method reads the real il2cpp field. It derefs to that parent, so inherited methods like `get_Container()` resolve on `&self`. Value types get `#[repr(C)]` only; a string parent gets no prefix (its size is unknown to Rust), so prefer binding paths.
 
 ## Macro reference
 

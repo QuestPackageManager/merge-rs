@@ -112,6 +112,9 @@ impl Parse for Def {
         for field in item.fields.iter_mut() {
             field.attrs.retain(|a| !a.path().is_ident("merge"));
         }
+        // The manifest was read from the fields as written; only now does
+        // the Rust struct get the runtime's layout.
+        apply_layout(&mut item, &decl);
 
         let mut impls = Vec::new();
         let mut shims = Vec::new();
@@ -576,6 +579,56 @@ const METHOD_FLAGS: &[(&str, i64)] = &[
     ("famorassem", 0x3),
     ("famorasfam", 0x5),
 ];
+
+/// Give the struct the managed instance layout, so the `&Self` the shims
+/// cast from a raw instance pointer sees its fields where il2cpp put them.
+///
+/// Always `#[repr(C)]` (declaration order, C alignment: what il2cpp's own
+/// field layout follows). A reference type additionally gets the
+/// cordl-style `__cordl_parent` prefix: the parent binding when the parent
+/// is a Rust path, or the bare object header (`klass`, `monitor`) for the
+/// default `System.Object` parent. A string parent has no Rust type to
+/// measure, so it gets no prefix; value types are unboxed and have none.
+fn apply_layout(item: &mut ItemStruct, decl: &crate::model::Decl) {
+    if !item.attrs.iter().any(|a| a.path().is_ident("repr")) {
+        item.attrs.push(syn::parse_quote!(#[repr(C)]));
+    }
+    if decl.value_type {
+        return;
+    }
+    let prefix_ty: Type = match (&decl.parent_path, &decl.parent) {
+        (Some(p), _) => Type::Path(syn::TypePath {
+            qself: None,
+            path: p.path.clone(),
+        }),
+        // Il2CppObject, spelled in core so the expansion needs no crate.
+        (None, None) => syn::parse_quote!([*mut ::core::ffi::c_void; 2]),
+        (None, Some(_)) => return,
+    };
+    let field: syn::Field = syn::Field {
+        attrs: vec![syn::parse_quote!(#[doc(hidden)])],
+        vis: syn::Visibility::Inherited,
+        mutability: syn::FieldMutability::None,
+        ident: Some(Ident::new("__cordl_parent", Span::call_site())),
+        colon_token: Some(Default::default()),
+        ty: prefix_ty,
+    };
+    match &mut item.fields {
+        syn::Fields::Named(f) => f.named.insert(0, field),
+        syn::Fields::Unnamed(f) => f.unnamed.insert(
+            0,
+            syn::Field {
+                ident: None,
+                colon_token: None,
+                ..field
+            },
+        ),
+        syn::Fields::Unit => {
+            item.fields = syn::Fields::Named(syn::parse_quote!({ #field }));
+            item.semi_token = None;
+        }
+    }
+}
 
 /// The struct's `syn::Data`, for the shared container parser.
 fn struct_data(item: &ItemStruct) -> syn::Data {
