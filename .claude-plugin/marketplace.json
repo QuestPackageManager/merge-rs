@@ -1,0 +1,11 @@
+{
+  "name": "merge-rs",
+  "owner": { "name": "QuestPackageManager" },
+  "plugins": [
+    {
+      "name": "merge-rs",
+      "source": "./",
+      "description": "merge_type! + bs-cordl guidance: setup, override forms, layout, diagnostics"
+    }
+  ]
+}

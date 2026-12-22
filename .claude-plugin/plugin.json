@@ -1,0 +1,5 @@
+{
+  "name": "merge-rs",
+  "description": "Skills for declaring il2cpp custom types in Rust Quest mods with merge-rs and bs-cordl-rust",
+  "version": "0.1.0"
+}

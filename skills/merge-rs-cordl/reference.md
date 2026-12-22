@@ -1,0 +1,35 @@
+# merge_type! diagnostics → fixes
+
+Match the error text, then apply the fix. Errors from `build.rs` come with
+`file:line:col` from `mergegen`. They are the same parser errors as the macro's.
+
+| Error contains | Cause | Fix |
+| --- | --- | --- |
+| `does not match this type's libil2cpp::Type NAMESPACE/CLASS_NAME` (E0080) | The path translates to a different metadata name than the binding reports (e.g. `Il2CppReflectionType` is really `System.RuntimeType`). | Point at the binding of the real type, or set `#[merge(type = "Ns.Real")]` on that field or param. |
+| unresolved import / `cannot find type` on a `bs_cordl::...` path | The bs-cordl feature is off. | Add `"Ns+Type"` (parent, or methods called) or `"cordl_class_Ns+Type"` (struct only). |
+| `declares implements = [..], but no trait impl ... block for X` | Interface without implementation. | Add `trait impl crate::traits::X for Ty { .. }` with the interface's methods, or drop the interface. |
+| `trait impl X for Ty overrides methods of X, but Ty declares it neither as the parent ... nor in implements` | Trait name does not match the parent or an interface. | Rename the local trait to the C# type name. For a grandparent's virtual, use an `export impl` with `#[merge(overrides = "Ns.Declaring::Method")] virtual fn`. |
+| `merge_type! takes the struct, export impl, and trait impl blocks only` | Helper fn, const or plain impl inside the macro. | Move it below the macro. |
+| `merge_type! impls must target the declared struct by plain name` | `impl super::Ty` or a generic. | Write `export impl Ty`. |
+| `trait impl takes impl TraitPath for TheStruct` | Malformed trait block. | `trait impl path::Trait for Ty { .. }` |
+| `exported methods cannot be unsafe, async, or variadic` | — | Make the method safe. Put `unsafe { }` inside the body. |
+| `exported methods cannot be generic` | — | One concrete method per instantiation, or a non-exported generic helper. |
+| `virtual/new and static are mutually exclusive` | `virtual fn` without a receiver. | Add `&self`/`&mut self`, or drop `virtual`. |
+| `static` and the method's receiver disagree | `flags = ...` or `static` contradicts the receiver. | Let the receiver decide. Drop `static` from the flags. |
+| `unknown method flag` / `unknown type flag` | Typo or unsupported word. | Use a listed word or a raw int literal. |
+| `generic types need an explicit type string` | Generic that is not `Gc<T>`/`Name_N<..>`. | `#[merge(type = "...")]` (field) or `#[merge(ty = "...")]` (param). |
+| ``ByRef` (a managed ref) has no manifest spelling`` | `ByRef<T>` param or field. | Use `#[merge(ty = "T*")]`, or pass the value. |
+| `type path is only a bindings-crate prefix` | Path like `bs_cordl::Foo` where `Foo` is only a module. | Write the full type path. |
+| `tuple-struct fields need #[merge(name = "...")]` | Unnamed field. | Use named fields. |
+| `declare the parent/interfaces either in the : clause or with parent = / implements =` | Both forms used. | Keep the `:` clause. |
+| `merge takes at most two positional options` | Extra positional string. | `#[merge("Assembly", "Namespace", name = "...")]` |
+| `integer literal out of range` / `unsupported binary operator` / named const in flags | The build script evaluates literals only. | Use literal ints joined with `\|`. |
+
+## Runtime (Merge log, `adb logcat | grep -i merge`)
+
+| Log line | Cause | Fix |
+| --- | --- | --- |
+| `override base Ns.T not found` | `overrides` names a type absent from metadata. | Fix the namespace or type. Nested types and other mods' types must exist before Merge runs. |
+| `base method M on Ns.T not found with N parameters` | M is declared on an ancestor of T, or the arity differs. | Name the **declaring** type in `overrides`. Match the parameter count, receiver excluded. |
+| `bad overrides reference` | Missing `::`. | `"Ns.Type::Method"` |
+| Crash calling a method on the custom type | Missing `__merge_*` export, or an empty vtable slot from one of the errors above. | `llvm-nm -D` the `.so`. Fix the logged override errors. |

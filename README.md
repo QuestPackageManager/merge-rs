@@ -195,6 +195,10 @@ let _ = unsafe {
 
 Needs your project's restored `extern/` (declare the `merge` qpm2 dependency; set `MERGE_EXTERN_DIR` in `.cargo/config.toml` `[env]` so dependency build scripts see it). The build links `-lmerge` against it, so your cdylib resolves against the `libmerge.so` scotland2 loads.
 
+## Claude Code skill
+
+`skills/merge-rs-cordl` teaches an agent the setup, the override forms, the layout and every diagnostic. Install it with `/plugin marketplace add QuestPackageManager/merge-rs` then `/plugin install merge-rs@merge-rs`, or copy the folder into your mod's `.claude/skills/`.
+
 ## Building this repo
 
 ```sh
