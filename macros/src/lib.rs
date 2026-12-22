@@ -8,7 +8,8 @@
 //! Its job is the compile-time half of the same block:
 //!
 //! * validate every attribute and signature (errors carry real spans);
-//! * emit the struct and impls, plus the `MERGE_NAMESPACE`/`MERGE_NAME` consts;
+//! * emit the struct and impls, plus the `MERGE_NAMESPACE`/`MERGE_NAME` consts,
+//!   `merge_class()` and a `libil2cpp::Type` impl;
 //! * generate a `#[unsafe(no_mangle)] extern "C"` shim per exported
 //!   method, under the symbol the build-script manifest records;
 //! * existence-check every binding path the attributes reference.
@@ -65,7 +66,9 @@ use syn::parse_macro_input;
 /// `trait impl` block), `attributes` (TypeAttributes - flag words like
 /// `sealed, serializable` or integers; default public + layout for the
 /// declared kind), `type_enum` (`class`/`valuetype`/...) and `value_type`
-/// (the `class`/`struct` keyword already picks these), `size_offset`.
+/// (the `class`/`struct` keyword already picks these), `size_offset`,
+/// `runtime_namespace` (a function path that `merge_class()` calls for the
+/// namespace to find the class in; the manifest is unaffected).
 ///
 /// Field options (`#[merge(...)]` on each field): `type` / `ty` (manifest
 /// ref or binding path; inferred from the Rust type when omitted), `name`,

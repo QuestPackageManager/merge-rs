@@ -406,6 +406,7 @@ dependencies = [
 name = "test_mod"
 version = "0.1.0"
 dependencies = [
+ "libil2cpp",
  "merge-rs-macros",
  "mergegen",
 ]

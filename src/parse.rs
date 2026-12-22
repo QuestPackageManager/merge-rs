@@ -61,6 +61,7 @@ const TYPE_ALLOWED: &[&str] = &[
     "type_enum",
     "value_type",
     "size_offset",
+    "runtime_namespace",
 ];
 /// `TypeAttributes` bits spellable in `attributes =` as bare words or in
 /// `|` expressions. Layout and string-format entries name alternatives
@@ -244,6 +245,7 @@ pub fn decl_from(
         .take_int_with_names("attributes", TYPE_FLAGS)?
         .unwrap_or(default_attributes as i64);
     let size_offset = kvs.take_int("size_offset")?.unwrap_or(0);
+    let runtime_namespace = kvs.take_path("runtime_namespace")?;
     kvs.reject_remaining("merge", TYPE_ALLOWED)?;
     // An unset assembly stays empty here: the emitter fills in the crate
     // name, which only the package (not one parsed block) knows.
@@ -323,6 +325,7 @@ pub fn decl_from(
         name,
         parent,
         parent_path,
+        runtime_namespace,
         interfaces,
         fields,
         attributes,

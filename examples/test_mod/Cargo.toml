@@ -8,6 +8,9 @@ publish = false
 
 [dependencies]
 merge-rs-macros = { path = "../../macros" }
+libil2cpp = { git = "https://github.com/QuestPackageManager/quest-hook-rs", default-features = false, features = [
+    "il2cpp_v39",
+] }
 [build-dependencies]
 mergegen = { path = "../.." }
 

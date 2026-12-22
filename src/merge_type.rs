@@ -613,8 +613,7 @@ fn apply_layout(item: &mut ItemStruct, decl: &crate::model::Decl) {
             qself: None,
             path: p.path.clone(),
         }),
-        // Il2CppObject, spelled in core so the expansion needs no crate.
-        (None, None) => syn::parse_quote!([*mut ::core::ffi::c_void; 2]),
+        (None, None) => syn::parse_quote!(::libil2cpp::Il2CppObject),
         (None, Some(_)) => return,
     };
     let field: syn::Field = syn::Field {
@@ -640,6 +639,71 @@ fn apply_layout(item: &mut ItemStruct, decl: &crate::model::Decl) {
             item.semi_token = None;
         }
     }
+}
+
+/// libil2cpp's `Type` for the declared type, with `merge_class` as its class,
+/// so that `Gc<T>`, casts and calls with it as an argument work. A reference
+/// type also gets `AsRef`/`AsMut<Il2CppObject>`, and so `RefType`: every
+/// instance begins with the object header. Generic types are skipped (their
+/// C# generics cannot be named here).
+fn il2cpp_type(
+    item: &ItemStruct,
+    decl: &Decl,
+    runtime_namespace: &proc_macro2::TokenStream,
+) -> Option<proc_macro2::TokenStream> {
+    if !item.generics.params.is_empty() {
+        return None;
+    }
+    let ident = &item.ident;
+    let namespace = syn::LitStr::new(&decl.namespace, Span::call_site());
+    let name = syn::LitStr::new(&decl.name, Span::call_site());
+    let getter = quote! {{
+        <Self>::merge_class().unwrap_or_else(|| {
+            ::core::panic!(
+                "class {}.{} not found: is the Merge qmod installed, and is the type's manifest \
+                 shipped next to the mod?",
+                #runtime_namespace,
+                <Self>::MERGE_NAME,
+            )
+        })
+    }};
+    if decl.value_type {
+        return Some(quote! {
+            ::libil2cpp::unsafe_impl_value_type!(in ::libil2cpp for #ident => #namespace.#name #getter);
+        });
+    }
+    // A parent of `Il2CppObject` itself already gives these impls through
+    // the parent chain.
+    let parent_is_object = decl
+        .parent_path
+        .as_ref()
+        .and_then(|p| p.path.segments.last())
+        .is_some_and(|s| s.ident == "Il2CppObject");
+    let object = (!parent_is_object).then(|| {
+        quote! {
+            #[automatically_derived]
+            impl ::core::convert::AsRef<::libil2cpp::Il2CppObject> for #ident {
+                #[inline]
+                fn as_ref(&self) -> &::libil2cpp::Il2CppObject {
+                    // SAFETY: every instance begins with the object header.
+                    unsafe { &*::core::ptr::from_ref(self).cast::<::libil2cpp::Il2CppObject>() }
+                }
+            }
+
+            #[automatically_derived]
+            impl ::core::convert::AsMut<::libil2cpp::Il2CppObject> for #ident {
+                #[inline]
+                fn as_mut(&mut self) -> &mut ::libil2cpp::Il2CppObject {
+                    // SAFETY: as in `as_ref`.
+                    unsafe { &mut *::core::ptr::from_mut(self).cast::<::libil2cpp::Il2CppObject>() }
+                }
+            }
+        }
+    });
+    Some(quote! {
+        ::libil2cpp::unsafe_impl_reference_type!(in ::libil2cpp for #ident => #namespace.#name #getter);
+        #object
+    })
 }
 
 /// The struct's `syn::Data`, for the shared container parser.
@@ -1148,6 +1212,11 @@ pub fn expand(def: &Def) -> proc_macro2::TokenStream {
         .collect();
     let shim_toks: Vec<_> = shims.iter().map(Shim::to_tokens).collect();
     let native_size = native_size_static(item, decl);
+    let runtime_namespace = match &decl.runtime_namespace {
+        Some(path) => quote!(::core::convert::AsRef::<str>::as_ref(&#path())),
+        None => quote!(Self::MERGE_NAMESPACE),
+    };
+    let il2cpp_type = il2cpp_type(item, decl, &runtime_namespace);
     // cordl-style parent chain (`cordl_parent!`): a declared type has the
     // parent's fields as its memory prefix, so the view references the
     // runtime hands out (raw instance pointers cast to `&Self`) also span
@@ -1200,16 +1269,31 @@ pub fn expand(def: &Def) -> proc_macro2::TokenStream {
         #parent
 
         // Manifest identity as inherent consts: readable from Rust (e.g. to
-        // build runtime `NewType` declarations through merge-rs-ffi), and
-        // the expansion references nothing outside core, so declaring a
-        // type pulls in no merge-rs crate at all.
+        // build runtime `NewType` declarations through merge-rs-ffi). The
+        // expansion references no merge-rs crate, only core, std and
+        // libil2cpp.
         #[automatically_derived]
         impl #ident {
             /// The manifest namespace this type was declared in.
             pub const MERGE_NAMESPACE: &'static str = #namespace;
             /// The manifest type name this type was declared with.
             pub const MERGE_NAME: &'static str = #name;
+
+            /// The class that Merge created for this type, or `None` if
+            /// there is none (yet). Found by name on the first success,
+            /// then cached.
+            pub fn merge_class() -> ::core::option::Option<&'static ::libil2cpp::Il2CppClass> {
+                static CLASS: ::std::sync::OnceLock<&'static ::libil2cpp::Il2CppClass> =
+                    ::std::sync::OnceLock::new();
+                if let ::core::option::Option::Some(class) = CLASS.get() {
+                    return ::core::option::Option::Some(class);
+                }
+                let class = ::libil2cpp::Il2CppClass::find(#runtime_namespace, Self::MERGE_NAME)?;
+                ::core::option::Option::Some(*CLASS.get_or_init(|| class))
+            }
         }
+
+        #il2cpp_type
 
         // Every binding path the attributes referenced is existence-checked
         // here: a typo, or a cordl namespace feature left off, is a compile

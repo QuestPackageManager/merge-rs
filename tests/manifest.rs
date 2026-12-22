@@ -229,6 +229,23 @@ merge_type! {
 }
 
 #[test]
+fn runtime_namespace_leaves_the_manifest_alone() {
+    // Only the generated `merge_class` lookup uses it.
+    let src = r#"
+merge_type! {
+    #[merge(namespace = "Base", runtime_namespace = crate::names::namespace)]
+    class Renamed {}
+}
+"#;
+    let (_dir, out) = emit("runtime-ns", &[("lib.rs", src)], None);
+    let manifest = read(&out.join("merge_types.json"));
+    assert_eq!(manifest["types"][0]["namespace"], "Base");
+    assert!(errors("runtime-ns-str", &src.replace("crate::names::namespace", "\"Ns\""))
+        .iter()
+        .any(|e| e.contains("`runtime_namespace` must be a Rust path")));
+}
+
+#[test]
 fn plain_items_are_not_manifest_sources() {
     // Types outside merge_type! blocks are ordinary Rust: nothing emitted.
     let src = r#"

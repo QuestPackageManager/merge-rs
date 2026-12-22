@@ -354,6 +354,14 @@ impl Kvs {
         }
     }
 
+    /// A Rust path, kept as written (`crate::names::namespace`).
+    pub fn take_path(&mut self, key: &str) -> syn::Result<Option<ExprPath>> {
+        self.take_of(key, "a Rust path", |v| match v {
+            Value::Path(p) => Some(p),
+            _ => None,
+        })
+    }
+
     pub fn take_bool(&mut self, key: &str) -> syn::Result<Option<bool>> {
         self.take_of(key, "`true` or `false`", |v| match v {
             Value::Bool(b) => Some(b),

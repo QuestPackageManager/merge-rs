@@ -205,6 +205,11 @@ Consequences:
 - You never build these structs with a struct literal. il2cpp allocates the
   instances (`AddComponent`, Zenject `Bind<..>().AsSingle()`, `il2cpp_object_new`).
 - Value types (`struct` keyword) get `#[repr(C)]` and no prefix.
+- Every type implements `libil2cpp::Type` (reference types also
+  `AsRef`/`AsMut<Il2CppObject>`), so `Gc<T>`, `cast` and `#[inject(T)]`
+  work. `T::merge_class()` returns the class, or `None` before Merge made
+  it: use it to fail gracefully instead of the `Type` impl's panic. Do not
+  write your own `unsafe_impl_reference_type!` for a merge type.
 
 ### Native (Rust-only) fields
 
@@ -282,7 +287,9 @@ Declaration `#[merge(...)]`: `namespace` (default: global namespace) and `name`
 `hit_mod.dll`), so one crate gets one image without you naming it. Set it only to
 split a mod across images. That emits `<crate>.<assembly>.json` per image. The
 positional form `("Assembly", "Namespace")` also works. Other options: `attributes = sealed | abstract | ...`,
-`type_enum`, `value_type`, `size_offset`.
+`type_enum`, `value_type`, `size_offset`, and `runtime_namespace = path::to::fn`
+(for a namespace that build.rs rewrites in the manifest: `merge_class()` looks
+the class up in what the function returns).
 
 Method `#[merge(...)]`: `name`, flag words (`virtual final newslot abstract
 static public private family assembly specialname ...`), `flags = ...` (replaces

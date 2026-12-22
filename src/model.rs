@@ -40,6 +40,11 @@ pub struct Decl {
     /// or `: Parent, ...` clause): lets the macro emit the cordl-style
     /// parent chain. `None` for string parents (no Rust type to name).
     pub parent_path: Option<syn::ExprPath>,
+    /// `runtime_namespace = path`: a function the generated `merge_class`
+    /// calls for the namespace to look the class up in, for types whose
+    /// manifest namespace is rewritten after the build. The manifest
+    /// emitter ignores it.
+    pub runtime_namespace: Option<syn::ExprPath>,
     /// Manifest type-refs.
     pub interfaces: Vec<String>,
     pub fields: Vec<Field>,
