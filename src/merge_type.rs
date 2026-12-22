@@ -176,7 +176,7 @@ impl Parse for Def {
         // the declared type loads with dangling interface slots.
         for iface in &decl.interfaces {
             let want = base_name(iface.rsplit('.').next().unwrap_or(iface));
-            if !implemented.iter().any(|t| base_name(t) == want) {
+            if !implemented.iter().any(|t| trait_base_name(t) == want) {
                 return Err(syn::Error::new_spanned(
                     &item.ident,
                     format!(
@@ -692,19 +692,19 @@ fn trait_impl_path(item: &ItemImpl) -> syn::Result<syn::Path> {
 /// an interface (vs the parent's virtuals): the declared parent's spelling
 /// or the matching declared interface's spelling. Anything else silently
 /// mislinks the method table, so it is an error. Compares last path
-/// segments only (the trait is conventionally a thin local trait, not the
-/// bindings' type, so full spellings differ by design) and strips generic
-/// arity (`IDictionary_2` implements ``IDictionary`2``).
+/// segments only (the trait is cordl's contract trait or a thin local
+/// trait, not the bindings' type, so full spellings differ by design) and
+/// strips generic arity (`IDictionary_2` implements ``IDictionary`2``).
 fn resolve_trait_base(decl: &Decl, trait_name: &str) -> syn::Result<(String, bool)> {
     if let Some(parent) = &decl.parent
-        && base_name(parent.rsplit('.').next().unwrap_or(parent)) == base_name(trait_name)
+        && base_name(parent.rsplit('.').next().unwrap_or(parent)) == trait_base_name(trait_name)
     {
         return Ok((parent.clone(), false));
     }
     if let Some(iface) = decl
         .interfaces
         .iter()
-        .find(|i| base_name(i.rsplit('.').next().unwrap_or(i)) == base_name(trait_name))
+        .find(|i| base_name(i.rsplit('.').next().unwrap_or(i)) == trait_base_name(trait_name))
     {
         return Ok((iface.clone(), true));
     }
@@ -730,6 +730,13 @@ fn base_name(name: &str) -> &str {
         Some(i) if i > 0 && name[i + 1..].bytes().all(|b| b.is_ascii_digit()) => &name[..i],
         _ => name,
     }
+}
+
+/// The type a trait of this name implements: cordl's generated contract
+/// traits end in `_Methods` (`Context_Methods` implements `Context`), and
+/// thin local traits spell the type's name directly.
+fn trait_base_name(name: &str) -> &str {
+    base_name(name.strip_suffix("_Methods").unwrap_or(name))
 }
 
 /// Convert every method of one impl block into a manifest method plus a

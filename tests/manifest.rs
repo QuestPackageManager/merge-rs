@@ -390,6 +390,30 @@ merge_type! {
 }
 
 #[test]
+fn cordl_contract_traits_link_to_the_type_they_name() {
+    // cordl's bindings give interfaces and abstract classes a contract
+    // trait named `<Type>_Methods`; it links to `<Type>`, stripping the
+    // arity the bindings' idents add (`ArrayPool_1_Methods` for `ArrayPool`1`).
+    let src = r#"
+merge_type! {
+    #[merge("MyMod", implements = ["System.IDisposable"])]
+    struct S;
+
+    trait impl bs_cordl::System::IDisposable_Methods for S {
+        fn Dispose(&self) {}
+    }
+}
+"#;
+    let (_dir, out) = emit("contract-name", &[("lib.rs", src)], None);
+    let m = read(&out.join("merge_types.json"));
+    let methods = m["types"][0]["methods"].as_array().unwrap();
+    // The `_Methods` suffix is stripped like the arity: same interface,
+    // same flags, overrides linking to it.
+    assert_eq!(methods[0]["flags"], 0x6 | 0x40 | 0x20 | 0x80 | 0x100);
+    assert_eq!(methods[0]["overrides"], "System.IDisposable::Dispose");
+}
+
+#[test]
 fn static_flag_must_agree_with_the_receiver() {
     let src = r#"
 merge_type! {

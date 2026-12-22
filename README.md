@@ -71,8 +71,10 @@ Paths work wherever strings do. merge-rs translates them by name convention only
 ```rust
 use libil2cpp::Gc;
 
-// The bindings generate no overridable traits, so `trait impl` targets thin
-// local traits; the trait's NAME is what links it to the parent/interface.
+// Under the bindings' `traits` feature, cordl gives every interface and
+// abstract class a contract trait of its overridable methods, named
+// `<Type>_Methods`. A `trait impl` can target it directly (the trait's NAME
+// is what links it to the parent/interface); thin local traits work too.
 pub trait Context { fn InstallInstallers(&mut self); }
 pub trait IDisposable { fn Dispose(&self); }
 
@@ -108,7 +110,7 @@ Translation rules:
 | `List_1<T>` | ``List`1`` (instantiations aren't referenceable) |
 | `ByRef<T>` | rejected — name the type explicitly |
 
-And two trait rules: a `trait impl` must target the declared parent or a declared interface (matched by the trait's last segment), and every declared interface **requires** one — an interface without its implementation would give the runtime dangling slots.
+And two trait rules: a `trait impl` must target the declared parent or a declared interface (matched by the trait's last segment; cordl's contract traits, `<Type>_Methods`, are matched by the type they name), and every declared interface **requires** one — an interface without its implementation would give the runtime dangling slots.
 
 The struct gets the managed layout cordl uses: `#[repr(C)]` with the parent binding as a hidden first field (`__cordl_parent`; the object header when there is no parent), so `self.field` in an exported method reads the real il2cpp field. It derefs to that parent, so inherited methods like `get_Container()` resolve on `&self`. Value types get `#[repr(C)]` only; a string parent gets no prefix (its size is unknown to Rust), so prefer binding paths.
 

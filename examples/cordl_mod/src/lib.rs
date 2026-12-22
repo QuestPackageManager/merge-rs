@@ -17,12 +17,16 @@
 //! makes.
 //!
 //! bs-cordl-rust generates structs, inherent methods, and trait *impls*
-//! (`Type`, `RefType`, ...) - it does not generate overridable traits.
-//! For `trait impl` blocks, merge-rs wants any trait whose name matches
-//! the parent or a declared interface; the usual source is a thin local
-//! trait like [`traits`] below: implementing it type-checks each exported
-//! signature against the shape you declared and exports the method as an
-//! override/implementation of the metadata method of the same name.
+//! (`Type`, `RefType`, ...). Generated with cordl's `traits` feature, each
+//! interface and abstract class also gets a contract trait of its
+//! overridable methods, named `<Type>_Methods`, whose abstract methods
+//! rustc then requires of any implementation. Published bindings predate
+//! that, so this example uses the other supported source of `trait impl`
+//! targets: a thin local trait whose name matches the parent or a declared
+//! interface, like [`traits`] below. Either way, implementing the trait
+//! type-checks each exported signature against the shape you declared and
+//! exports the method as an override/implementation of the metadata method
+//! of the same name.
 //!
 //! ```sh
 //! cargo ndk -t arm64-v8a build --release
